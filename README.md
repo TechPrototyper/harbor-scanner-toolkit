@@ -1,0 +1,128 @@
+# harbor-scanner-toolkit
+
+Go building blocks for [Harbor](https://goharbor.io) scanner adapters.
+
+Harbor talks to scanners through a small HTTP contract, the
+[Pluggable Scanner Adapter API](https://github.com/goharbor/pluggable-scanner-spec).
+This module implements everything that contract needs — the wire types, the
+asynchronous job handling, the HTTP layer — plus a driver interface so one
+adapter can drive several scanning engines and merge their findings into a
+single report.
+
+It is the shared foundation of two adapters:
+
+| Adapter | Engines |
+|---|---|
+| [harbor-scanner-grype](https://github.com/TechPrototyper/harbor-scanner-grype) | Grype |
+| [harbor-scanner-ensemble](https://github.com/TechPrototyper/harbor-scanner-ensemble) | Grype and Trivy together, findings merged |
+
+Standard library only. No third-party dependencies.
+
+## Packages
+
+| Package | What it is |
+|---|---|
+| `pkg/harbor` | Wire types and MIME constants of the Scanner Adapter API v1.0 |
+| `pkg/job` | Asynchronous scan jobs between `POST /scan` and `GET /scan/{id}/report`; in-memory store behind a `Store` interface |
+| `pkg/engine` | `Driver` interface, a registry, and `RunAll` — every engine in parallel, its own timeout, errors and panics isolated per engine |
+| `pkg/api` | `http.Handler` for the whole contract: metadata, scan, report, Accept negotiation, error envelopes |
+| `pkg/merge` | Folds the findings of n engines into one deterministic report |
+| `pkg/grype` | Driver for the [Grype](https://github.com/anchore/grype) CLI |
+| `pkg/trivy` | Driver for the [Trivy](https://github.com/aquasecurity/trivy) CLI |
+| `pkg/config` | `SCANNER_*` environment configuration, strict: an invalid value fails at startup |
+
+## Writing a driver
+
+```go
+type Driver interface {
+    Info(ctx context.Context) (Info, error)
+    Scan(ctx context.Context, t Target) ([]harbor.VulnerabilityItem, error)
+}
+```
+
+A driver returns **Harbor items**, not its engine's raw format. The
+engine-specific translation stays with the driver, so the merge only ever
+sees one model. Set `vendor_attributes["source"]` to your engine's name, and
+`["source_id"]` when you report a finding under a canonical CVE rather than
+the identifier your engine used.
+
+Register it, and it takes part in every scan:
+
+```go
+reg := engine.NewRegistry()
+_ = reg.Register("grype", grype.NewCLIRunner(grype.CLIOptions{}))
+_ = reg.Register("trivy", trivy.New(trivy.Options{}))
+drivers, err := reg.Select([]string{"grype", "trivy"})
+```
+
+The registry rejects two engines whose names share a first letter, because
+that letter is the provenance marker in the merged report.
+
+## How the merge decides
+
+Deterministic, no model in the scan path: the same input produces the same
+bytes. The merge key is `(canonical ID, normalised package, normalised
+version)`.
+
+| Field | Rule |
+|---|---|
+| `severity` | highest wins |
+| `fix_version` | union of the version lists, deduplicated, sorted |
+| `description` | longest, prefixed with the provenance marker |
+| `links` | union, deduplicated, stable order |
+| `preferred_cvss` | highest base score |
+| `cwe_ids` | union, sorted |
+| `layer` | first non-empty |
+
+Two normalisations carry most of the weight, and both were derived from real
+reports rather than guessed:
+
+* **Versions.** Trivy reports Go's standard library as `v1.24.13`, Grype as
+  `go1.24.13`. Without stripping the `v` and `go` prefixes, not a single
+  stdlib finding merges. On a measured pair of reports this alone moved the
+  intersection from 44 to 94 of 115 findings.
+* **Identifiers.** Engines report the same vulnerability under a CVE, a GHSA
+  or a vendor identifier. Drivers resolve to a CVE where the engine offers
+  the mapping, and keep the original in `ids_by_source`.
+
+The same normalisation also folds duplicates **within** one engine: in that
+measured report Grype produced 163 matches for 115 distinct findings.
+
+## Provenance
+
+Every merged finding says where it came from, twice. Once for people, as a
+prefix on the description, because Harbor's UI does not render vendor
+attributes:
+
+* `(*)` — every engine that ran reported it
+* `(G)`, `(T)`, `(GT)` — the sorted initials of the engines that did
+
+And once for machines, in `vendor_attributes`:
+
+```json
+{
+  "sources": ["grype", "trivy"],
+  "severity_by_source": {"grype": "Critical", "trivy": "High"},
+  "ids_by_source": {"grype": "GHSA-...", "trivy": "CVE-..."},
+  "fix_by_source": {"grype": "0.52.0", "trivy": "0.55.0"}
+}
+```
+
+That second form is what makes a merge auditable: you can reconstruct every
+decision without the raw reports.
+
+## Why several engines
+
+Measured on one image, twice, on the same day:
+
+| | Both | Grype only | Trivy only |
+|---|---|---|---|
+| Grype 0.112, older databases | 94 | 21 | 0 |
+| Grype 0.118, current databases | 58 | 1 | 40 |
+
+Which scanner sees more is a property of the database state, not of the
+scanner. That is the argument for running several and taking the union.
+
+## License
+
+Apache 2.0.

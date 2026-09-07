@@ -1,0 +1,364 @@
+package trivy
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/harbor"
+)
+
+// EngineName is the registry name and provenance source of this driver.
+const EngineName = "trivy"
+
+// Vendor attribute keys written by Map (shared vocabulary with pkg/grype).
+const (
+	AttrSource   = "source"
+	AttrSourceID = "source_id"
+	AttrPURL     = "purl"
+	AttrTarget   = "target"    // the Trivy result target the finding came from
+	AttrFixState = "fix_state" // Trivy's Status field
+	AttrDataSrc  = "data_source"
+)
+
+// Environment variables Trivy reads for registry credentials. They are
+// passed to the child process only, never on the command line.
+const (
+	EnvUsername     = "TRIVY_USERNAME"
+	EnvPassword     = "TRIVY_PASSWORD"
+	EnvToken        = "TRIVY_REGISTRY_TOKEN"
+	EnvInsecure     = "TRIVY_INSECURE"
+	EnvNonSSL       = "TRIVY_NON_SSL"
+	EnvNoProgress   = "TRIVY_NO_PROGRESS"
+	EnvSkipDBUpdate = "TRIVY_SKIP_DB_UPDATE"
+	EnvCacheDir     = "TRIVY_CACHE_DIR"
+)
+
+// Execer runs an external command; the same contract as pkg/grype's.
+type Execer interface {
+	Run(ctx context.Context, name string, args []string, env []string) (stdout []byte, err error)
+}
+
+// OSExecer runs real processes via os/exec.
+type OSExecer struct{}
+
+// Run executes name with args, environment = os.Environ() + env.
+func (OSExecer) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("run %s: %w: stderr: %s", name, err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+// Options configure the CLI driver.
+type Options struct {
+	Path         string        // trivy binary, default "trivy"
+	Timeout      time.Duration // per scan, default 5m
+	InsecureTLS  bool          // TRIVY_INSECURE
+	UseHTTP      bool          // TRIVY_NON_SSL
+	SkipDBUpdate bool          // TRIVY_SKIP_DB_UPDATE (default true: DB refreshed by the container)
+	CacheDir     string        // TRIVY_CACHE_DIR
+}
+
+// CLIDriver shells out to the trivy binary.
+type CLIDriver struct {
+	Opts Options
+	Exec Execer
+}
+
+// New returns a CLIDriver with defaults applied (Path "trivy",
+// Timeout 5m, SkipDBUpdate true, OSExecer).
+func New(opts Options) *CLIDriver {
+	if opts == (Options{}) {
+		// A fully zero Options means "give me the defaults". The zero
+		// value of the bool fields is indistinguishable from an
+		// explicit false, so the SkipDBUpdate default (true) can only
+		// be applied to the zero Options.
+		opts = Options{Path: "trivy", Timeout: 5 * time.Minute, SkipDBUpdate: true}
+	}
+	if opts.Path == "" {
+		opts.Path = "trivy"
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Minute
+	}
+	return &CLIDriver{Opts: opts, Exec: OSExecer{}}
+}
+
+// Command is the argv and extra environment for one invocation.
+type Command struct {
+	Args []string
+	Env  []string
+}
+
+// ImageRef builds "<host>/<repository>@<digest>" from a target; the
+// registry URL's scheme and any trailing slash are stripped.
+func ImageRef(t engine.Target) (string, error) {
+	u, err := url.Parse(t.Registry)
+	if err != nil || u.Host == "" {
+		return "", errors.New("trivy: registry URL must contain a host")
+	}
+	if t.Repository == "" {
+		return "", errors.New("trivy: repository is required")
+	}
+	if t.Digest == "" {
+		return "", errors.New("trivy: digest is required")
+	}
+	return u.Host + "/" + t.Repository + "@" + t.Digest, nil
+}
+
+// splitAuth splits an HTTP Authorization header value into its scheme and
+// credential ("Basic abc" -> "Basic", "abc"); an empty value yields "".
+func splitAuth(auth string) (scheme, credential string) {
+	if i := strings.IndexByte(auth, ' '); i >= 0 {
+		return auth[:i], auth[i+1:]
+	}
+	return auth, ""
+}
+
+// BuildCommand turns a target into trivy argv + env:
+//
+//	args: image --format json --quiet --scanners vuln <ImageRef>
+//	env:  Basic <b64(user:pass)> -> TRIVY_USERNAME/TRIVY_PASSWORD
+//	      Bearer <token>         -> TRIVY_REGISTRY_TOKEN
+//	      TRIVY_NO_PROGRESS=true, TRIVY_SKIP_DB_UPDATE per Options,
+//	      TRIVY_INSECURE / TRIVY_NON_SSL when configured,
+//	      TRIVY_CACHE_DIR when set
+//
+// An empty Auth is allowed (anonymous pull); any other scheme is an error.
+func (d *CLIDriver) BuildCommand(t engine.Target) (Command, error) {
+	ref, err := ImageRef(t)
+	if err != nil {
+		return Command{}, err
+	}
+	cmd := Command{Args: []string{"image", "--format", "json", "--quiet", "--scanners", "vuln", ref}}
+	env := []string{
+		EnvNoProgress + "=true",
+		EnvSkipDBUpdate + "=" + strconv.FormatBool(d.Opts.SkipDBUpdate),
+	}
+	switch scheme, credential := splitAuth(t.Auth); strings.ToLower(scheme) {
+	case "": // anonymous pull, no credential env
+	case "basic":
+		userPass, err := base64.StdEncoding.DecodeString(credential)
+		if err != nil {
+			return Command{}, fmt.Errorf("trivy: invalid Basic credential: %w", err)
+		}
+		user, pass, ok := strings.Cut(string(userPass), ":")
+		if !ok {
+			return Command{}, errors.New("trivy: Basic credential must be <user>:<password>")
+		}
+		env = append(env, EnvUsername+"="+user, EnvPassword+"="+pass)
+	case "bearer":
+		env = append(env, EnvToken+"="+credential)
+	default:
+		return Command{}, fmt.Errorf("trivy: unsupported authorization scheme %q", scheme)
+	}
+	if d.Opts.InsecureTLS {
+		env = append(env, EnvInsecure+"=true")
+	}
+	if d.Opts.UseHTTP {
+		env = append(env, EnvNonSSL+"=true")
+	}
+	if d.Opts.CacheDir != "" {
+		env = append(env, EnvCacheDir+"="+d.Opts.CacheDir)
+	}
+	cmd.Env = env
+	return cmd, nil
+}
+
+// versionOutput is the subset of `trivy version --format json` we consume.
+type versionOutput struct {
+	Version         string `json:"Version"`
+	VulnerabilityDB struct {
+		UpdatedAt string `json:"UpdatedAt"`
+	} `json:"VulnerabilityDB"`
+}
+
+// Info implements engine.Driver: version and DB build date from
+// `trivy version --format json`.
+func (d *CLIDriver) Info(ctx context.Context) (engine.Info, error) {
+	out, err := d.Exec.Run(ctx, d.Opts.Path, []string{"version", "--format", "json"}, nil)
+	if err != nil {
+		return engine.Info{}, fmt.Errorf("trivy version: %w", err)
+	}
+	var vo versionOutput
+	if err := json.Unmarshal(out, &vo); err != nil {
+		return engine.Info{}, fmt.Errorf("trivy version: decode output: %w", err)
+	}
+	db := ""
+	if t, err := time.Parse(time.RFC3339, vo.VulnerabilityDB.UpdatedAt); err == nil {
+		db = t.UTC().Format(time.RFC3339)
+	}
+	return engine.Info{Name: EngineName, Version: vo.Version, DB: db}, nil
+}
+
+// Scan implements engine.Driver: run Trivy, parse the report, map it.
+func (d *CLIDriver) Scan(ctx context.Context, t engine.Target) ([]harbor.VulnerabilityItem, error) {
+	cmd, err := d.BuildCommand(t)
+	if err != nil {
+		return nil, err
+	}
+	scanCtx := ctx
+	if d.Opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		scanCtx, cancel = context.WithTimeout(ctx, d.Opts.Timeout)
+		defer cancel()
+	}
+	out, err := d.Exec.Run(scanCtx, d.Opts.Path, cmd.Args, cmd.Env)
+	if err != nil {
+		return nil, fmt.Errorf("trivy scan: %w", err)
+	}
+	var rep Report
+	if err := json.Unmarshal(out, &rep); err != nil {
+		return nil, fmt.Errorf("trivy scan: decode output: %w", err)
+	}
+	return Map(&rep), nil
+}
+
+// MapSeverity converts a Trivy severity (upper case) to Harbor's.
+// Unknown or empty input becomes SevUnknown.
+func MapSeverity(s string) harbor.Severity {
+	switch strings.ToUpper(s) {
+	case "CRITICAL":
+		return harbor.SevCritical
+	case "HIGH":
+		return harbor.SevHigh
+	case "MEDIUM":
+		return harbor.SevMedium
+	case "LOW":
+		return harbor.SevLow
+	default:
+		return harbor.SevUnknown
+	}
+}
+
+// Map converts a parsed report into Harbor items. Rules:
+//   - one item per vulnerability entry, across all Results
+//   - severity via MapSeverity
+//   - fix_version = FixedVersion verbatim
+//   - description = Description, or Title when Description is empty
+//   - links = PrimaryURL first, then References, deduplicated
+//   - layer from Layer.Digest / Layer.DiffID
+//   - preferred_cvss = the highest V3Score among all vendors (its vector
+//     comes with it); highest V2Score likewise
+//   - cwe_ids = CweIDs
+//   - vendor_attributes: source=trivy, purl, target, fix_state,
+//     data_source, and source_id when the entry's id is not a CVE
+func Map(rep *Report) []harbor.VulnerabilityItem {
+	items := make([]harbor.VulnerabilityItem, 0)
+	for _, res := range rep.Results {
+		for _, v := range res.Vulnerabilities {
+			items = append(items, mapVulnerability(res.Target, v))
+		}
+	}
+	return items
+}
+
+// mapVulnerability translates one finding of one result target into a
+// Harbor item.
+func mapVulnerability(target string, v Vulnerability) harbor.VulnerabilityItem {
+	description := v.Description
+	if description == "" {
+		description = v.Title
+	}
+	item := harbor.VulnerabilityItem{
+		ID:          v.VulnerabilityID,
+		Pkg:         v.PkgName,
+		Version:     v.InstalledVersion,
+		FixVersion:  v.FixedVersion,
+		Severity:    MapSeverity(v.Severity),
+		Description: description,
+		// non-nil even when empty so the report marshals as []
+		Links:  make([]string, 0, 1+len(v.References)),
+		CweIDs: v.CweIDs,
+		VendorAttributes: map[string]any{
+			AttrSource: EngineName,
+		},
+	}
+	item.Links = appendLinks(item.Links, v.PrimaryURL, v.References)
+	if v.Layer.Digest != "" || v.Layer.DiffID != "" {
+		item.Layer = &harbor.Layer{Digest: v.Layer.Digest, DiffID: v.Layer.DiffID}
+	}
+	if cvss := preferredCVSS(v.CVSS); cvss != nil {
+		item.PreferredCVSS = cvss
+	}
+	if v.PkgIdentifier.PURL != "" {
+		item.VendorAttributes[AttrPURL] = v.PkgIdentifier.PURL
+	}
+	if target != "" {
+		item.VendorAttributes[AttrTarget] = target
+	}
+	if v.Status != "" {
+		item.VendorAttributes[AttrFixState] = v.Status
+	}
+	if v.DataSource != nil && v.DataSource.ID != "" {
+		item.VendorAttributes[AttrDataSrc] = v.DataSource.ID
+	}
+	if !strings.HasPrefix(v.VulnerabilityID, "CVE-") {
+		item.VendorAttributes[AttrSourceID] = v.VulnerabilityID
+	}
+	return item
+}
+
+// appendLinks returns primaryURL first, then refs, skipping empty and
+// already-seen URLs.
+func appendLinks(links []string, primaryURL string, refs []string) []string {
+	seen := make(map[string]bool, 1+len(refs))
+	for _, u := range append([]string{primaryURL}, refs...) {
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		links = append(links, u)
+	}
+	return links
+}
+
+// preferredCVSS picks the highest V3 and V2 scores across all vendors
+// (each with its own vector). Vendors are walked in sorted order so the
+// result is deterministic for a given report; a tie keeps the first
+// vendor. Returns nil when no V2/V3 score is present.
+func preferredCVSS(cvss map[string]CVSS) *harbor.CVSSDetails {
+	if len(cvss) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(cvss))
+	for k := range cvss {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out harbor.CVSSDetails
+	for _, k := range keys {
+		c := cvss[k]
+		if c.V3Score > 0 && (out.ScoreV3 == nil || c.V3Score > *out.ScoreV3) {
+			score := c.V3Score
+			out.ScoreV3 = &score
+			out.VectorV3 = c.V3Vector
+		}
+		if c.V2Score > 0 && (out.ScoreV2 == nil || c.V2Score > *out.ScoreV2) {
+			score := c.V2Score
+			out.ScoreV2 = &score
+			out.VectorV2 = c.V2Vector
+		}
+	}
+	if out.ScoreV3 == nil && out.ScoreV2 == nil {
+		return nil
+	}
+	return &out
+}

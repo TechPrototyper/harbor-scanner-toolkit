@@ -1,0 +1,355 @@
+package trivy
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/harbor"
+)
+
+var _ engine.Driver = (*CLIDriver)(nil)
+
+type stubExec struct {
+	stdout  []byte
+	err     error
+	gotName string
+	gotArgs []string
+	gotEnv  []string
+	delay   time.Duration
+}
+
+func (s *stubExec) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
+	s.gotName, s.gotArgs, s.gotEnv = name, args, env
+	if len(args) > 0 && args[0] == "version" {
+		return []byte(`{"Version":"0.68.2","VulnerabilityDB":{"UpdatedAt":"2026-09-06T12:00:00Z"}}`), nil
+	}
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.stdout, s.err
+}
+
+var target = engine.Target{
+	Repository: "platform/app",
+	Digest:     "sha256:0000",
+	Registry:   "https://harbor.example:8443/",
+	Auth:       "Bearer tok.en",
+}
+
+func loadReport(t *testing.T) *Report {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/trivy-sample.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep Report
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("fixture must parse: %v", err)
+	}
+	return &rep
+}
+
+func envValue(env []string, key string) (string, bool) {
+	for _, e := range env {
+		if strings.HasPrefix(e, key+"=") {
+			return strings.TrimPrefix(e, key+"="), true
+		}
+	}
+	return "", false
+}
+
+func find(t *testing.T, items []harbor.VulnerabilityItem, id, pkg string) harbor.VulnerabilityItem {
+	t.Helper()
+	for _, it := range items {
+		if it.ID == id && it.Pkg == pkg {
+			return it
+		}
+	}
+	t.Fatalf("item %s/%s not found", id, pkg)
+	return harbor.VulnerabilityItem{}
+}
+
+func TestNewDefaults(t *testing.T) {
+	d := New(Options{})
+	if d.Opts.Path != "trivy" || d.Opts.Timeout != 5*time.Minute || !d.Opts.SkipDBUpdate || d.Exec == nil {
+		t.Fatalf("defaults not applied: %+v exec=%v", d.Opts, d.Exec != nil)
+	}
+}
+
+func TestImageRef(t *testing.T) {
+	ref, err := ImageRef(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != "harbor.example:8443/platform/app@sha256:0000" {
+		t.Fatalf("ref = %q", ref)
+	}
+	if _, err := ImageRef(engine.Target{}); err == nil {
+		t.Fatal("empty target must be an error")
+	}
+	if _, err := ImageRef(engine.Target{Registry: "https://h", Repository: "r"}); err == nil {
+		t.Fatal("missing digest must be an error")
+	}
+}
+
+func TestBuildCommandBearer(t *testing.T) {
+	cmd, err := New(Options{}).BuildCommand(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"image", "--format json", "--quiet", "harbor.example:8443/platform/app@sha256:0000"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args %q missing %q", joined, want)
+		}
+	}
+	if v, ok := envValue(cmd.Env, EnvToken); !ok || v != "tok.en" {
+		t.Errorf("%s = %q (present=%v)", EnvToken, v, ok)
+	}
+	if _, ok := envValue(cmd.Env, EnvUsername); ok {
+		t.Error("no username for Bearer auth")
+	}
+	if v, _ := envValue(cmd.Env, EnvSkipDBUpdate); v != "true" {
+		t.Errorf("%s = %q, want true by default", EnvSkipDBUpdate, v)
+	}
+	// credentials must never appear on the command line
+	if strings.Contains(joined, "tok.en") {
+		t.Error("credentials leaked into argv")
+	}
+}
+
+func TestBuildCommandBasicAndFlags(t *testing.T) {
+	cred := base64.StdEncoding.EncodeToString([]byte("robot$scanner:s3:cr3t"))
+	d := New(Options{InsecureTLS: true, UseHTTP: true, SkipDBUpdate: false, CacheDir: "/tmp/trivy"})
+	tt := target
+	tt.Auth = "Basic " + cred
+	cmd, err := d.BuildCommand(tt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		EnvUsername: "robot$scanner",
+		EnvPassword: "s3:cr3t", // only the first colon separates
+		EnvInsecure: "true",
+		EnvNonSSL:   "true",
+		EnvCacheDir: "/tmp/trivy",
+	} {
+		if v, ok := envValue(cmd.Env, key); !ok || v != want {
+			t.Errorf("%s = %q (present=%v), want %q", key, v, ok, want)
+		}
+	}
+	if v, _ := envValue(cmd.Env, EnvSkipDBUpdate); v != "false" {
+		t.Errorf("%s = %q, want false when configured", EnvSkipDBUpdate, v)
+	}
+}
+
+func TestBuildCommandAnonymousAndBadScheme(t *testing.T) {
+	d := New(Options{})
+	tt := target
+	tt.Auth = ""
+	cmd, err := d.BuildCommand(tt)
+	if err != nil {
+		t.Fatalf("anonymous must be allowed: %v", err)
+	}
+	if _, ok := envValue(cmd.Env, EnvUsername); ok {
+		t.Error("no credentials expected")
+	}
+	tt.Auth = "Digest abc"
+	if _, err := d.BuildCommand(tt); err == nil {
+		t.Error("unknown scheme must be rejected")
+	}
+	tt.Auth = "Basic %%%notbase64"
+	if _, err := d.BuildCommand(tt); err == nil {
+		t.Error("invalid base64 must be rejected")
+	}
+}
+
+func TestInfo(t *testing.T) {
+	d := New(Options{})
+	d.Exec = &stubExec{}
+	info, err := d.Info(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Name != EngineName || info.Version != "0.68.2" {
+		t.Errorf("info = %+v", info)
+	}
+	if info.DB == "" {
+		t.Error("DB build date must be reported")
+	}
+	if info.Initial() != "T" {
+		t.Errorf("initial = %q, want T", info.Initial())
+	}
+}
+
+func TestMapSeverity(t *testing.T) {
+	cases := map[string]harbor.Severity{
+		"CRITICAL": harbor.SevCritical, "HIGH": harbor.SevHigh, "MEDIUM": harbor.SevMedium,
+		"LOW": harbor.SevLow, "UNKNOWN": harbor.SevUnknown, "": harbor.SevUnknown,
+		"critical": harbor.SevCritical, "bogus": harbor.SevUnknown,
+	}
+	for in, want := range cases {
+		if got := MapSeverity(in); got != want {
+			t.Errorf("MapSeverity(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestMapFixtureCountAndDistribution(t *testing.T) {
+	items := Map(loadReport(t))
+	if len(items) != 94 {
+		t.Fatalf("want 94 items from the fixture, got %d", len(items))
+	}
+	dist := map[harbor.Severity]int{}
+	for _, it := range items {
+		dist[it.Severity]++
+		if it.VendorAttributes[AttrSource] != EngineName {
+			t.Fatalf("%s: source = %v, want trivy", it.ID, it.VendorAttributes[AttrSource])
+		}
+	}
+	want := map[harbor.Severity]int{
+		harbor.SevCritical: 1, harbor.SevHigh: 60, harbor.SevMedium: 28,
+		harbor.SevLow: 2, harbor.SevUnknown: 3,
+	}
+	for sev, n := range want {
+		if dist[sev] != n {
+			t.Errorf("severity %s: got %d, want %d", sev, dist[sev], n)
+		}
+	}
+}
+
+func TestMapFieldsCritical(t *testing.T) {
+	items := Map(loadReport(t))
+	it := find(t, items, "CVE-2026-56854", "golang.org/x/crypto")
+	if it.Severity != harbor.SevCritical {
+		t.Errorf("severity = %s", it.Severity)
+	}
+	if it.Version != "v0.50.0" {
+		t.Errorf("version = %q (verbatim from InstalledVersion)", it.Version)
+	}
+	if it.FixVersion != "0.55.0" {
+		t.Errorf("fix_version = %q", it.FixVersion)
+	}
+	if it.Description == "" {
+		t.Error("description must be filled")
+	}
+	if len(it.Links) < 2 || !strings.Contains(it.Links[0], "avd.aquasec.com") {
+		t.Errorf("links must start with PrimaryURL, got %v", it.Links[:min(2, len(it.Links))])
+	}
+	if len(it.CweIDs) != 1 || it.CweIDs[0] != "CWE-863" {
+		t.Errorf("cwe_ids = %v", it.CweIDs)
+	}
+	if it.Layer == nil || it.Layer.Digest == "" {
+		t.Errorf("layer = %+v", it.Layer)
+	}
+	if it.PreferredCVSS == nil || it.PreferredCVSS.ScoreV3 == nil {
+		t.Fatalf("preferred_cvss missing: %+v", it.PreferredCVSS)
+	}
+	if it.VendorAttributes[AttrPURL] == nil || it.VendorAttributes[AttrTarget] == nil {
+		t.Errorf("vendor attrs = %v", it.VendorAttributes)
+	}
+}
+
+func TestMapPicksHighestCVSSScore(t *testing.T) {
+	rep := &Report{Results: []Result{{Target: "app", Vulnerabilities: []Vulnerability{{
+		VulnerabilityID: "CVE-2020-1", PkgName: "p", InstalledVersion: "1", Severity: "HIGH",
+		CVSS: map[string]CVSS{
+			"redhat": {V3Vector: "low-vec", V3Score: 5.0, V2Vector: "v2-low", V2Score: 3.0},
+			"nvd":    {V3Vector: "high-vec", V3Score: 9.1, V2Vector: "v2-high", V2Score: 7.5},
+		},
+	}}}}}
+	it := Map(rep)[0]
+	if it.PreferredCVSS == nil || *it.PreferredCVSS.ScoreV3 != 9.1 || it.PreferredCVSS.VectorV3 != "high-vec" {
+		t.Fatalf("highest V3 must win: %+v", it.PreferredCVSS)
+	}
+	if it.PreferredCVSS.ScoreV2 == nil || *it.PreferredCVSS.ScoreV2 != 7.5 || it.PreferredCVSS.VectorV2 != "v2-high" {
+		t.Errorf("highest V2 must win: %+v", it.PreferredCVSS)
+	}
+}
+
+func TestMapNonCVEKeepsSourceID(t *testing.T) {
+	items := Map(loadReport(t))
+	it := find(t, items, "GHSA-w5pp-99ch-qj29", "github.com/go-git/go-git/v5")
+	if it.VendorAttributes[AttrSourceID] != "GHSA-w5pp-99ch-qj29" {
+		t.Errorf("non-CVE id must be preserved as source_id: %v", it.VendorAttributes)
+	}
+}
+
+func TestMapEmptyAndNoFix(t *testing.T) {
+	if items := Map(&Report{}); len(items) != 0 {
+		t.Fatalf("empty report -> no items, got %d", len(items))
+	}
+	rep := &Report{Results: []Result{{Target: "app", Vulnerabilities: []Vulnerability{{
+		VulnerabilityID: "CVE-2020-2", PkgName: "p", InstalledVersion: "1", Severity: "LOW", Title: "only a title",
+	}}}}}
+	it := Map(rep)[0]
+	if it.FixVersion != "" {
+		t.Errorf("missing FixedVersion must stay empty, got %q", it.FixVersion)
+	}
+	if it.Description != "only a title" {
+		t.Errorf("Title must stand in for an empty Description, got %q", it.Description)
+	}
+	if it.Links == nil {
+		t.Error("links must be non-nil so the report marshals as []")
+	}
+}
+
+func TestScanEndToEnd(t *testing.T) {
+	raw, _ := os.ReadFile("testdata/trivy-sample.json")
+	se := &stubExec{stdout: raw}
+	d := New(Options{Path: "/opt/trivy"})
+	d.Exec = se
+	items, err := d.Scan(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 94 {
+		t.Fatalf("want 94 items, got %d", len(items))
+	}
+	if se.gotName != "/opt/trivy" {
+		t.Errorf("binary path = %q", se.gotName)
+	}
+}
+
+func TestScanErrors(t *testing.T) {
+	d := New(Options{})
+	d.Exec = &stubExec{err: errors.New("exit status 1: db is corrupt")}
+	if _, err := d.Scan(context.Background(), target); err == nil || !strings.Contains(err.Error(), "db is corrupt") {
+		t.Fatalf("engine error must surface: %v", err)
+	}
+	d.Exec = &stubExec{stdout: []byte("not json")}
+	if _, err := d.Scan(context.Background(), target); err == nil {
+		t.Fatal("unparseable output must be an error")
+	}
+}
+
+func TestScanTimeout(t *testing.T) {
+	d := New(Options{Timeout: 50 * time.Millisecond})
+	d.Exec = &stubExec{stdout: []byte("{}"), delay: 2 * time.Second}
+	start := time.Now()
+	_, err := d.Scan(context.Background(), target)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("timeout not enforced")
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
