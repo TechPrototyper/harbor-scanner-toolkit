@@ -538,3 +538,152 @@ func TestRefreshDBHonoursTheDeadline(t *testing.T) {
 		t.Fatal("deadline not honoured")
 	}
 }
+
+// ── the age check ─────────────────────────────────────────────────────
+
+// dbExec answers `trivy version` with a configurable database date, counts
+// those calls, and serves a scan with an empty report.
+type dbExec struct {
+	updatedAt  string
+	versions   int
+	versionErr error
+	scans      int
+}
+
+func (e *dbExec) Run(_ context.Context, _ string, args []string, _ []string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "version" {
+		e.versions++
+		if e.versionErr != nil {
+			return nil, e.versionErr
+		}
+		return []byte(`{"Version":"0.77.0","VulnerabilityDB":{"UpdatedAt":"` + e.updatedAt + `"}}`), nil
+	}
+	e.scans++
+	return []byte(`{"Results":[]}`), nil
+}
+
+var epoch = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+func ageDriver(e *dbExec, opts Options) (*CLIDriver, *time.Time) {
+	now := epoch
+	d := New(opts)
+	d.Exec = e
+	d.Now = func() time.Time { return now }
+	return d, &now
+}
+
+func TestScanRefusesAStaleDatabaseNamingDateAndLimit(t *testing.T) {
+	built := epoch.Add(-130 * time.Hour)
+	e := &dbExec{updatedAt: built.Format(time.RFC3339)}
+	d, _ := ageDriver(e, Options{MaxDBAge: 120 * time.Hour})
+	_, err := d.Scan(context.Background(), target)
+	if !errors.Is(err, ErrDBStale) {
+		t.Fatalf("want ErrDBStale, got %v", err)
+	}
+	var se *DBStaleError
+	if !errors.As(err, &se) || !se.Built.Equal(built) || se.MaxAge != 120*time.Hour || se.Age != 130*time.Hour {
+		t.Fatalf("error details = %+v", se)
+	}
+	for _, want := range []string{"2026-12-06T02:00:00Z", "120h0m0s", "stale"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("message %q must name %q", err.Error(), want)
+		}
+	}
+	if e.scans != 0 {
+		t.Error("a stale database must not be scanned with")
+	}
+}
+
+func TestScanAcceptsADatabaseWithinTheLimit(t *testing.T) {
+	e := &dbExec{updatedAt: epoch.Add(-119 * time.Hour).Format(time.RFC3339)}
+	d, _ := ageDriver(e, Options{MaxDBAge: 120 * time.Hour})
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if e.scans != 1 {
+		t.Fatalf("scans = %d", e.scans)
+	}
+}
+
+func TestZeroMaxDBAgeDisablesTheCheck(t *testing.T) {
+	e := &dbExec{updatedAt: "2001-01-01T00:00:00Z"}
+	d, _ := ageDriver(e, Options{})
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatalf("no limit configured, got %v", err)
+	}
+	if e.versions != 0 {
+		t.Error("with the check off, no `trivy version` process may be started")
+	}
+}
+
+// A scan that updates the database itself brings a current one; judging
+// the old one first would fail scans that are about to fix themselves.
+func TestAgeCheckIsSkippedWhenTheScanUpdatesTheDatabase(t *testing.T) {
+	e := &dbExec{updatedAt: "2001-01-01T00:00:00Z"}
+	d, _ := ageDriver(e, Options{MaxDBAge: time.Hour, UpdateDB: true})
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// With a limit configured, a database that cannot be dated is not trusted.
+func TestUnknownDatabaseDateFailsTheScanWhenALimitIsSet(t *testing.T) {
+	for name, e := range map[string]*dbExec{
+		"version fails":   {versionErr: errors.New("exit status 1: no db")},
+		"date is missing": {updatedAt: ""},
+		"date is garbage": {updatedAt: "yesterday"},
+	} {
+		d, _ := ageDriver(e, Options{MaxDBAge: 120 * time.Hour})
+		_, err := d.Scan(context.Background(), target)
+		if err == nil || !strings.Contains(err.Error(), "cannot determine the age") {
+			t.Errorf("%s: want a clear error, got %v", name, err)
+		}
+		if e.scans != 0 {
+			t.Errorf("%s: scanned anyway", name)
+		}
+	}
+}
+
+// The check must not start a process per scan.
+func TestDatabaseDateIsRememberedBetweenScansAndForgottenByRefresh(t *testing.T) {
+	e := &dbExec{updatedAt: epoch.Add(-time.Hour).Format(time.RFC3339)}
+	d, now := ageDriver(e, Options{MaxDBAge: 120 * time.Hour})
+	for i := 0; i < 5; i++ {
+		if _, err := d.Scan(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.versions != 1 {
+		t.Fatalf("5 scans started %d `trivy version` processes, want 1", e.versions)
+	}
+
+	*now = now.Add(dbDateTTL + time.Second) // the memory expires
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if e.versions != 2 {
+		t.Fatalf("after the TTL the date must be read again, versions = %d", e.versions)
+	}
+
+	if err := d.RefreshDB(context.Background()); err != nil { // dbExec accepts the download commands
+		t.Fatal(err)
+	}
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if e.versions != 3 {
+		t.Fatalf("a refresh must make the next scan read the date again, versions = %d", e.versions)
+	}
+}
+
+func TestAFailedDateLookupIsNotRemembered(t *testing.T) {
+	e := &dbExec{versionErr: errors.New("boom")}
+	d, _ := ageDriver(e, Options{MaxDBAge: time.Hour})
+	if _, err := d.Scan(context.Background(), target); err == nil {
+		t.Fatal("want an error")
+	}
+	e.versionErr, e.updatedAt = nil, epoch.Format(time.RFC3339)
+	if _, err := d.Scan(context.Background(), target); err != nil {
+		t.Fatalf("the failure must not stick: %v", err)
+	}
+}

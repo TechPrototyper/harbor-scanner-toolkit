@@ -134,7 +134,7 @@ type CLIDriver struct {
 	// The database build date, remembered so that the age check does not
 	// start a process per scan.
 	dbMu      sync.Mutex
-	dbBuilt   time.Time
+	dbBuiltAt time.Time
 	dbFetched time.Time
 }
 
@@ -304,22 +304,108 @@ type versionOutput struct {
 	} `json:"VulnerabilityDB"`
 }
 
-// Info implements engine.Driver: version and DB build date from
-// `trivy version --format json`.
-func (d *CLIDriver) Info(ctx context.Context) (engine.Info, error) {
+// readVersion runs `trivy version --format json`.
+func (d *CLIDriver) readVersion(ctx context.Context) (versionOutput, error) {
 	out, err := d.Exec.Run(ctx, d.Opts.Path, []string{"version", "--format", "json"}, nil)
 	if err != nil {
-		return engine.Info{}, fmt.Errorf("trivy version: %w", err)
+		return versionOutput{}, fmt.Errorf("trivy version: %w", err)
 	}
 	var vo versionOutput
 	if err := json.Unmarshal(out, &vo); err != nil {
-		return engine.Info{}, fmt.Errorf("trivy version: decode output: %w", err)
+		return versionOutput{}, fmt.Errorf("trivy version: decode output: %w", err)
+	}
+	return vo, nil
+}
+
+// Info implements engine.Driver: version and DB build date from
+// `trivy version --format json`.
+func (d *CLIDriver) Info(ctx context.Context) (engine.Info, error) {
+	vo, err := d.readVersion(ctx)
+	if err != nil {
+		return engine.Info{}, err
 	}
 	db := ""
 	if t, err := time.Parse(time.RFC3339, vo.VulnerabilityDB.UpdatedAt); err == nil {
 		db = t.UTC().Format(time.RFC3339)
 	}
 	return engine.Info{Name: EngineName, Version: vo.Version, DB: db}, nil
+}
+
+// ErrDBStale is what a DBStaleError matches with errors.Is.
+var ErrDBStale = errors.New("trivy: vulnerability database is stale")
+
+// DBStaleError is returned by Scan when Options.MaxDBAge is set and the
+// vulnerability database is older than that.
+type DBStaleError struct {
+	Built  time.Time     // build date of the database (metadata UpdatedAt)
+	Age    time.Duration // its age when the scan was refused
+	MaxAge time.Duration // the limit
+}
+
+func (e *DBStaleError) Error() string {
+	return fmt.Sprintf("the vulnerability database is stale: it was built %s (%s ago), the limit is %s (SCANNER_DB_MAX_AGE); "+
+		"not scanning with it. The adapter refreshes it on its schedule, so look for failed refreshes in the log; restarting the pod fetches a new one",
+		e.Built.UTC().Format(time.RFC3339), e.Age.Round(time.Minute), e.MaxAge)
+}
+
+// Is makes errors.Is(err, ErrDBStale) true.
+func (e *DBStaleError) Is(target error) bool { return target == ErrDBStale }
+
+// dbDateTTL is how long the database build date is remembered between
+// scans. The date only ever moves forward, by RefreshDB (which forgets it)
+// or by Trivy itself, so remembering it cannot make a database look
+// younger than it is, and the age check costs no process per scan.
+const dbDateTTL = 5 * time.Minute
+
+// infoTimeout bounds the `trivy version` call behind the age check.
+const infoTimeout = 30 * time.Second
+
+func (d *CLIDriver) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+// dbBuilt returns the build date of the vulnerability database, from the
+// memory of an earlier call when that is recent enough.
+func (d *CLIDriver) dbBuilt(ctx context.Context) (time.Time, error) {
+	d.dbMu.Lock()
+	defer d.dbMu.Unlock()
+	if !d.dbFetched.IsZero() && d.now().Sub(d.dbFetched) < dbDateTTL {
+		return d.dbBuiltAt, nil
+	}
+	vctx, cancel := context.WithTimeout(ctx, infoTimeout)
+	defer cancel()
+	vo, err := d.readVersion(vctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	built, err := time.Parse(time.RFC3339, vo.VulnerabilityDB.UpdatedAt)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("trivy version: no usable vulnerability database build date (%q)", vo.VulnerabilityDB.UpdatedAt)
+	}
+	d.dbBuiltAt, d.dbFetched = built, d.now()
+	return built, nil
+}
+
+// checkDBAge enforces Options.MaxDBAge. With the scan-time update skipped
+// Trivy takes a database of any age, so a refresh that quietly stopped
+// working would otherwise end in scans that look fine and miss everything
+// published since. An unknown build date counts as a failure: with a limit
+// configured, a database that cannot be dated is not a database to rely on.
+func (d *CLIDriver) checkDBAge(ctx context.Context) error {
+	if d.Opts.MaxDBAge <= 0 || d.Opts.UpdateDB {
+		return nil
+	}
+	built, err := d.dbBuilt(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot determine the age of the vulnerability database, and a maximum age of %s is configured: %w", d.Opts.MaxDBAge, err)
+	}
+	if age := d.now().Sub(built); age > d.Opts.MaxDBAge {
+		return &DBStaleError{Built: built, Age: age, MaxAge: d.Opts.MaxDBAge}
+	}
+	return nil
 }
 
 // Scan implements engine.Driver: run Trivy, parse the report, map it.
@@ -333,6 +419,9 @@ func (d *CLIDriver) Scan(ctx context.Context, t engine.Target) ([]harbor.Vulnera
 		var cancel context.CancelFunc
 		scanCtx, cancel = context.WithTimeout(ctx, d.Opts.Timeout)
 		defer cancel()
+	}
+	if err := d.checkDBAge(scanCtx); err != nil {
+		return nil, err
 	}
 	out, err := d.Exec.Run(scanCtx, d.Opts.Path, cmd.Args, cmd.Env)
 	if err != nil {
