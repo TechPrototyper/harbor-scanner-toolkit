@@ -114,6 +114,23 @@ that covers several CVEs, the related record with the highest v3 score.
 The description is only borrowed when it unambiguously belongs to the
 finding.
 
+## Database dates in `/metadata`
+
+Every engine reports the build date of its vulnerability database through
+`Driver.Info`, and the server publishes it per engine
+(`harbor.scanner-adapter/engine.<name>.db`) and, for Harbor,
+as `harbor.scanner-adapter/vulnerability-database-updated-at`: the oldest of
+the engines' dates, since a report is only as current as the stalest database
+behind it. The engines' answers are cached for `EngineInfoTTL` (10 minutes by
+default) and read again after that, so the property follows a refreshed
+database without a restart. An engine that cannot tell (no database yet) is
+left out; if none can, the property is omitted.
+
+Grype does not print its database in `grype version`; the driver reads it with
+`grype db status -o json` (own 10 s timeout, no network). A missing or invalid
+database, or any failure of that call, is a warning in the log that carries
+Grype's reason and stderr, and "no date". It never fails startup or `/metadata`.
+
 ## Provenance
 
 Every merged finding says where it came from, twice. Once for people, as a

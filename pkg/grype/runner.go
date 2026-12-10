@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -15,12 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/harbor"
 )
 
 // Execer runs an external command. Abstracted so tests can fake the
 // Grype binary. Implementations must honour ctx cancellation and return
-// stdout; on non-zero exit they return stderr inside the error.
+// stdout; on non-zero exit they return stderr inside the error and still
+// return whatever the process wrote to stdout, because some Grype commands
+// (db status) report a problem as JSON on stdout together with exit code 1.
 type Execer interface {
 	Run(ctx context.Context, name string, args []string, env []string) (stdout []byte, err error)
 }
@@ -36,7 +39,7 @@ func (OSExecer) Run(ctx context.Context, name string, args []string, env []strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("run %s: %w: stderr: %s", name, err, stderr.String())
+		return stdout.Bytes(), fmt.Errorf("run %s: %w: stderr: %s", name, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -44,8 +47,9 @@ func (OSExecer) Run(ctx context.Context, name string, args []string, env []strin
 // Runner scans an artifact and returns Grype's Document.
 type Runner interface {
 	ScanRequest(ctx context.Context, req harbor.ScanRequest) (*Document, error)
-	// Version returns the Grype version and vulnerability DB build time
-	// (both may be empty if unknown). Used for /metadata.
+	// Version returns the Grype version and the vulnerability DB build
+	// time; the time is zero when it is unknown, which is not an error
+	// (see CLIRunner.DBStatus for where it comes from). Used for /metadata.
 	Version(ctx context.Context) (version string, dbBuilt time.Time, err error)
 }
 
@@ -56,6 +60,13 @@ type CLIOptions struct {
 	InsecureSkipTLS bool          // GRYPE_REGISTRY_INSECURE_SKIP_TLS_VERIFY
 	UseHTTP         bool          // GRYPE_REGISTRY_INSECURE_USE_HTTP
 	DBAutoUpdate    bool          // GRYPE_DB_AUTO_UPDATE (default false: DB is refreshed by the container/cron, not per scan)
+	// InfoTimeout bounds each `grype version` and `grype db status` call,
+	// default 10s: they are only metadata and must never hold up startup
+	// or /metadata for long.
+	InfoTimeout time.Duration
+	// Logger receives the warning when the vulnerability database date
+	// cannot be determined. nil means slog.Default().
+	Logger *slog.Logger
 	// MapperOptions steer the translation to Harbor items on the
 	// engine.Driver path. A pointer, because the zero value of
 	// MapperOptions is a meaningful configuration (PreferCVE=false) and
@@ -77,6 +88,9 @@ func NewCLIRunner(opts CLIOptions) *CLIRunner {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Minute
+	}
+	if opts.InfoTimeout <= 0 {
+		opts.InfoTimeout = 10 * time.Second
 	}
 	if opts.MapperOptions == nil {
 		d := DefaultMapperOptions()
@@ -214,16 +228,21 @@ func (r *CLIRunner) ScanRequest(ctx context.Context, req harbor.ScanRequest) (*D
 }
 
 // versionOutput is the subset of `grype version -o json` we consume.
+// That command has never contained the vulnerability database; its build
+// time is read with `grype db status` (see DBStatus).
 type versionOutput struct {
 	Version string `json:"version"`
-	DB      struct {
-		Built string `json:"built"`
-	} `json:"db"`
 }
 
-// Version runs `grype version -o json` and returns version + DB built time.
+// Version runs `grype version -o json` and returns the version and the
+// vulnerability DB build time. The DB time is best effort: a missing or
+// invalid database, a failed or slow `grype db status` yields the zero
+// time and a warning in the log, never an error, so startup and /metadata
+// do not depend on it.
 func (r *CLIRunner) Version(ctx context.Context) (string, time.Time, error) {
-	out, err := r.Exec.Run(ctx, r.Opts.Path, []string{"version", "-o", "json"}, nil)
+	vctx, cancel := context.WithTimeout(ctx, r.Opts.InfoTimeout)
+	defer cancel()
+	out, err := r.Exec.Run(vctx, r.Opts.Path, []string{"version", "-o", "json"}, nil)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("grype version: %w", err)
 	}
@@ -231,17 +250,101 @@ func (r *CLIRunner) Version(ctx context.Context) (string, time.Time, error) {
 	if err := json.Unmarshal(out, &vo); err != nil {
 		return "", time.Time{}, fmt.Errorf("grype version: decode output: %w", err)
 	}
-	built := time.Time{}
-	if t, err := time.Parse(time.RFC3339, vo.DB.Built); err == nil {
-		built = t
+	return vo.Version, r.dbBuiltOrZero(ctx), nil
+}
+
+// DBStatus is what `grype db status -o json` reports about the installed
+// vulnerability database.
+type DBStatus struct {
+	Built         time.Time // zero when absent or unparsable
+	Valid         bool
+	Error         string // Grype's own explanation when the DB is missing or invalid
+	SchemaVersion string
+	Path          string
+}
+
+// dbStatusOutput is `grype db status -o json`. Grype exits with code 1
+// and still prints this document on stdout when the database is missing or
+// invalid ({"valid": false, "error": "database does not exist", ...}).
+type dbStatusOutput struct {
+	Built         string `json:"built"`
+	Valid         bool   `json:"valid"`
+	Error         string `json:"error"`
+	SchemaVersion string `json:"schemaVersion"`
+	Path          string `json:"path"`
+}
+
+// DBStatus runs `grype db status -o json` under its own InfoTimeout and
+// reports the installed vulnerability database. It never touches the
+// network (the database auto-update is switched off for the call).
+//
+// The returned error is non-nil whenever there is no usable build time:
+// the command could not run or timed out, its output could not be read,
+// or the database is missing or invalid. The error then carries Grype's
+// own reason and its stderr, and the DBStatus holds whatever could be read.
+func (r *CLIRunner) DBStatus(ctx context.Context) (DBStatus, error) {
+	dctx, cancel := context.WithTimeout(ctx, r.Opts.InfoTimeout)
+	defer cancel()
+	env := []string{EnvCheckAppUpdate + "=false", EnvDBAutoUpdate + "=false"}
+	out, runErr := r.Exec.Run(dctx, r.Opts.Path, []string{"db", "status", "-o", "json"}, env)
+	var raw dbStatusOutput
+	if err := json.Unmarshal(out, &raw); err != nil {
+		if runErr != nil {
+			return DBStatus{}, fmt.Errorf("grype db status: %w", runErr)
+		}
+		return DBStatus{}, fmt.Errorf("grype db status: decode output: %w", err)
 	}
-	return vo.Version, built, nil
+	st := DBStatus{Valid: raw.Valid, Error: raw.Error, SchemaVersion: raw.SchemaVersion, Path: raw.Path}
+	if t, err := time.Parse(time.RFC3339, raw.Built); err == nil {
+		st.Built = t
+	}
+	switch {
+	case !st.Valid:
+		reason := st.Error
+		if reason == "" {
+			reason = "database is not valid"
+		}
+		if runErr != nil {
+			return st, fmt.Errorf("grype db status: %s: %w", reason, runErr)
+		}
+		return st, fmt.Errorf("grype db status: %s", reason)
+	case st.Built.IsZero():
+		return st, errors.New("grype db status: the database reports no build time")
+	}
+	return st, nil
+}
+
+// DBBuilt is the build time of the installed vulnerability database; see
+// DBStatus for when it fails.
+func (r *CLIRunner) DBBuilt(ctx context.Context) (time.Time, error) {
+	st, err := r.DBStatus(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.Built, nil
+}
+
+// dbBuiltOrZero is DBBuilt that degrades to the zero time and a warning.
+func (r *CLIRunner) dbBuiltOrZero(ctx context.Context) time.Time {
+	built, err := r.DBBuilt(ctx)
+	if err != nil {
+		log := r.Opts.Logger
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("grype vulnerability database date unavailable", "error", err.Error())
+		return time.Time{}
+	}
+	return built
 }
 
 // EngineName is the registry name and provenance source of this driver.
 const EngineName = "grype"
 
-// Info implements engine.Driver: the Grype version and DB build date.
+// Info implements engine.Driver: the Grype version and the DB build date
+// (RFC 3339, empty when the date is unavailable). The date is read afresh
+// on every call, so the owner of the call (pkg/api caches it for
+// /metadata) decides how current it is.
 func (r *CLIRunner) Info(ctx context.Context) (engine.Info, error) {
 	version, built, err := r.Version(ctx)
 	if err != nil {

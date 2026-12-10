@@ -32,7 +32,10 @@ type stubExec struct {
 func (s *stubExec) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
 	s.gotArgs = args
 	if len(args) > 0 && args[0] == "version" {
-		return []byte(`{"version":"0.112.0","db":{"built":"2026-09-06T01:31:12Z"}}`), nil
+		return []byte(`{"version":"0.112.0"}`), nil
+	}
+	if len(args) > 1 && args[0] == "db" && args[1] == "status" {
+		return []byte(`{"valid":true,"built":"2026-09-06T01:31:12Z","schemaVersion":"v6.0.2","path":"/db"}`), nil
 	}
 	return s.stdout, s.err
 }

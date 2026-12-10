@@ -233,3 +233,139 @@ func TestSingleEngineStillUsesTheLegacyRunner(t *testing.T) {
 		}
 	}
 }
+
+// ── vulnerability-database-updated-at ────────────────────────────────
+
+// dbEngine is a driver whose database date the test can move, the way a
+// re-download moves a real engine's.
+type dbEngine struct {
+	name string
+	db   atomic.Value // string
+}
+
+func newDBEngine(name, db string) *dbEngine {
+	e := &dbEngine{name: name}
+	e.db.Store(db)
+	return e
+}
+
+func (e *dbEngine) Info(ctx context.Context) (engine.Info, error) {
+	return engine.Info{Name: e.name, Version: "1", DB: e.db.Load().(string)}, nil
+}
+
+func (e *dbEngine) Scan(ctx context.Context, t engine.Target) ([]harbor.VulnerabilityItem, error) {
+	return nil, nil
+}
+
+func metadataOf(t *testing.T, s *Server) harbor.ScannerAdapterMetadata {
+	t.Helper()
+	rr := do(s, http.MethodGet, BasePath+"/metadata", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("metadata = %d", rr.Code)
+	}
+	var md harbor.ScannerAdapterMetadata
+	if err := json.Unmarshal(rr.Body.Bytes(), &md); err != nil {
+		t.Fatal(err)
+	}
+	return md
+}
+
+// With no DBUpdatedAt the property is derived from the engines, the
+// oldest date: the findings are only as current as the stalest database.
+// Both engines' own dates stay visible as engine.<name>.db.
+func TestMetadataDBDateIsTheOldestEngineDate(t *testing.T) {
+	g := newDBEngine("grype", "2026-12-10T06:26:23Z")
+	tr := newDBEngine("trivy", "2026-12-09T12:00:00Z")
+	s := multiServer(t, []engine.Named{{Name: "grype", Driver: g}, {Name: "trivy", Driver: tr}}, nil)
+	md := metadataOf(t, s)
+	if got := md.Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-09T12:00:00Z" {
+		t.Errorf("db-updated-at = %q, want trivy's older date", got)
+	}
+	if md.Properties[enginePropPrefix+"grype.db"] != "2026-12-10T06:26:23Z" || md.Properties[enginePropPrefix+"trivy.db"] != "2026-12-09T12:00:00Z" {
+		t.Errorf("per-engine dates: %v", md.Properties)
+	}
+}
+
+// The date is not captured once: it moves with the engines' Info, which
+// the server re-reads when its cache is older than EngineInfoTTL (and not
+// before: Harbor polls /metadata).
+func TestMetadataDBDateFollowsTheEnginesAfterTheTTL(t *testing.T) {
+	g := newDBEngine("grype", "2026-12-01T00:00:00Z")
+	tr := newDBEngine("trivy", "2026-12-02T00:00:00Z")
+	s := multiServer(t, []engine.Named{{Name: "grype", Driver: g}, {Name: "trivy", Driver: tr}},
+		func(o *Options) { o.EngineInfoTTL = 80 * time.Millisecond })
+	if got := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-01T00:00:00Z" {
+		t.Fatalf("initial = %q", got)
+	}
+	g.db.Store("2026-12-10T06:26:23Z") // the grype database was refreshed
+	if got := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-01T00:00:00Z" {
+		t.Errorf("inside the TTL the cached answer stands, got %q", got)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if got := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-02T00:00:00Z" {
+		t.Errorf("after the TTL the new grype date counts (trivy's is now the oldest), got %q", got)
+	}
+}
+
+func TestMetadataDBDateIgnoresEnginesWithoutOne(t *testing.T) {
+	g := newDBEngine("grype", "") // missing DB: no date
+	tr := newDBEngine("trivy", "2026-12-09T12:00:00Z")
+	s := multiServer(t, []engine.Named{{Name: "grype", Driver: g}, {Name: "trivy", Driver: tr}}, nil)
+	md := metadataOf(t, s)
+	if got := md.Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-09T12:00:00Z" {
+		t.Errorf("db-updated-at = %q", got)
+	}
+	if _, ok := md.Properties[enginePropPrefix+"grype.db"]; ok {
+		t.Error("an unknown date must not be invented for the engine")
+	}
+	// nobody knows: omitted
+	s = multiServer(t, []engine.Named{{Name: "grype", Driver: newDBEngine("grype", "")}, {Name: "trivy", Driver: newDBEngine("trivy", "garbage")}}, nil)
+	if _, ok := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; ok {
+		t.Error("no known date: the property must be omitted")
+	}
+}
+
+func TestMetadataExplicitDBDateWinsWhenSet(t *testing.T) {
+	g := newDBEngine("grype", "2026-12-10T06:26:23Z")
+	set := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	s := multiServer(t, []engine.Named{{Name: "grype", Driver: g}}, func(o *Options) {
+		o.DBUpdatedAt = func() time.Time { return set }
+	})
+	if got := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-01-02T03:04:05Z" {
+		t.Errorf("explicit DBUpdatedAt = %q", got)
+	}
+	// a zero answer means "unknown": the engines are asked
+	s = multiServer(t, []engine.Named{{Name: "grype", Driver: g}}, func(o *Options) {
+		o.DBUpdatedAt = func() time.Time { return time.Time{} }
+	})
+	if got := metadataOf(t, s).Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-10T06:26:23Z" {
+		t.Errorf("zero DBUpdatedAt must fall back to the engines, got %q", got)
+	}
+}
+
+// The legacy single-runner path: the runner is a driver (CLIRunner is
+// one), so its date is picked up the same way; its metadata still has
+// no engine.* properties.
+type driverRunner struct {
+	fakeRunner
+	db *dbEngine
+}
+
+func (d *driverRunner) Info(ctx context.Context) (engine.Info, error) { return d.db.Info(ctx) }
+func (d *driverRunner) Scan(ctx context.Context, t engine.Target) ([]harbor.VulnerabilityItem, error) {
+	return nil, nil
+}
+
+func TestMetadataLegacyRunnerDateFromItsInfo(t *testing.T) {
+	dr := &driverRunner{db: newDBEngine("grype", "2026-12-10T06:26:23Z")}
+	s := New(Options{Scanner: harbor.Scanner{Name: "Grype"}, EngineInfoTTL: time.Minute}, job.NewMemoryStore(), dr)
+	md := metadataOf(t, s)
+	if got := md.Properties[harbor.PropVulnDBUpdatedAt]; got != "2026-12-10T06:26:23Z" {
+		t.Errorf("db-updated-at = %q", got)
+	}
+	for k := range md.Properties {
+		if strings.HasPrefix(k, enginePropPrefix) {
+			t.Errorf("the legacy path must not grow engine properties: %s", k)
+		}
+	}
+}

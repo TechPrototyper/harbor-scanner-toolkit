@@ -30,9 +30,16 @@ const maxBodyBytes = 1 << 20
 
 // Options for the server.
 type Options struct {
-	Scanner       harbor.Scanner   // name/vendor/version reported in metadata and reports
-	RefreshAfter  int              // seconds for the Refresh-After header on 302 (default 15)
-	DBUpdatedAt   func() time.Time // for the metadata property; nil -> property omitted
+	Scanner      harbor.Scanner // name/vendor/version reported in metadata and reports
+	RefreshAfter int            // seconds for the Refresh-After header on 302 (default 15)
+	// DBUpdatedAt supplies the harbor.scanner-adapter/vulnerability-
+	// database-updated-at property. It is called on every /metadata
+	// request, so it may return a current value. Left nil, or when it
+	// returns the zero time, the property is derived from the engines'
+	// own Info().DB dates (the oldest one: the report is only as current
+	// as the stalest database), which are refreshed every EngineInfoTTL;
+	// it is omitted when no engine knows its date.
+	DBUpdatedAt   func() time.Time
 	MapperOptions grype.MapperOptions
 	Logger        *slog.Logger // nil -> slog.Default()
 
@@ -113,13 +120,13 @@ func (s *Server) Metadata() harbor.ScannerAdapterMetadata {
 		harbor.PropScannerType:               harbor.ScannerTypeOSPackageVuln,
 		harbor.PropRegistryAuthorizationType: "Bearer",
 	}
+	var dbAt time.Time
 	if s.opts.DBUpdatedAt != nil {
-		if t := s.opts.DBUpdatedAt(); !t.IsZero() {
-			props[harbor.PropVulnDBUpdatedAt] = t.UTC().Format(time.RFC3339)
-		}
+		dbAt = s.opts.DBUpdatedAt()
 	}
 	if s.multiEngine() {
-		for _, info := range s.engineInfos(context.Background()) {
+		infos := s.engineInfos(context.Background())
+		for _, info := range infos {
 			key := enginePropPrefix + info.Name
 			if info.Version != "" {
 				props[key] = info.Version
@@ -128,6 +135,18 @@ func (s *Server) Metadata() harbor.ScannerAdapterMetadata {
 				props[key+".db"] = info.DB
 			}
 		}
+		if dbAt.IsZero() {
+			dbAt = oldestDB(infos)
+		}
+	} else if dbAt.IsZero() {
+		// The legacy single-runner path has no engine properties, but when
+		// its runner can describe itself the date comes from there.
+		if _, ok := s.runner.(engine.Driver); ok {
+			dbAt = oldestDB(s.engineInfos(context.Background()))
+		}
+	}
+	if !dbAt.IsZero() {
+		props[harbor.PropVulnDBUpdatedAt] = dbAt.UTC().Format(time.RFC3339)
 	}
 	return harbor.ScannerAdapterMetadata{
 		Scanner: s.opts.Scanner,
@@ -333,6 +352,39 @@ func (s *Server) runEngines(ctx context.Context, j *job.Job) ([]harbor.Vulnerabi
 	return merge.Merge(results, s.opts.MergeOptions), nil
 }
 
+// infoDrivers are the drivers whose Info() feeds /metadata: the
+// configured engines, or on the legacy single-runner path the runner
+// itself when it is a driver (CLIRunner is).
+func (s *Server) infoDrivers() []engine.Named {
+	if s.multiEngine() {
+		return s.opts.Engines
+	}
+	if d, ok := s.runner.(engine.Driver); ok {
+		return []engine.Named{{Name: "runner", Driver: d}}
+	}
+	return nil
+}
+
+// oldestDB is the oldest parseable DB date among infos (RFC 3339, or a
+// plain date), the zero time when none is known. The oldest, because the
+// findings are only as current as the stalest database that took part.
+func oldestDB(infos []engine.Info) time.Time {
+	var oldest time.Time
+	for _, info := range infos {
+		t, err := time.Parse(time.RFC3339, info.DB)
+		if err != nil {
+			t, err = time.Parse("2006-01-02", info.DB)
+		}
+		if err != nil || t.IsZero() {
+			continue
+		}
+		if oldest.IsZero() || t.Before(oldest) {
+			oldest = t
+		}
+	}
+	return oldest
+}
+
 // engineInfos returns the cached Info() of every configured engine,
 // refreshing the cache when it is older than EngineInfoTTL. It never
 // starts a process while the cache is warm: Harbor polls /metadata.
@@ -347,8 +399,9 @@ func (s *Server) engineInfos(ctx context.Context) []engine.Info {
 	s.infoMu.Lock()
 	defer s.infoMu.Unlock()
 	if s.infoAt.IsZero() || time.Since(s.infoAt) >= ttl {
-		infos := make([]engine.Info, 0, len(s.opts.Engines))
-		for _, n := range s.opts.Engines {
+		drivers := s.infoDrivers()
+		infos := make([]engine.Info, 0, len(drivers))
+		for _, n := range drivers {
 			info, err := n.Driver.Info(ctx)
 			if err != nil {
 				s.opts.Logger.Warn("engine info unavailable", "engine", n.Name, "error", err.Error())
