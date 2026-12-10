@@ -101,7 +101,9 @@ func KeyOf(it harbor.VulnerabilityItem, opts Options) Key {
 //   - description: longest non-empty, then the provenance prefix
 //   - links: union, deduplicated, stable order (engine order, then
 //     the order within the engine)
-//   - preferred_cvss: highest base score; on a tie v3 beats v2
+//   - preferred_cvss: the highest v3 score and the highest v2 score, each
+//     with its vector and chosen independently; on a tie the first in fold
+//     order stays
 //   - cwe_ids: union, sorted
 //   - layer: first non-empty
 //   - vendor_attributes: flat union plus sources, severity_by_source,
@@ -344,7 +346,8 @@ func mergeFixVersion(items []harbor.VulnerabilityItem) string {
 }
 
 // mergeCVSS keeps the highest v3 and v2 base score across all items, each
-// with its vector; v3 beats v2 on a tie. nil when no score is present.
+// with its vector, each chosen independently; on a tie the first item in
+// fold order stays. nil when no score is present.
 func mergeCVSS(items []harbor.VulnerabilityItem) *harbor.CVSSDetails {
 	var d harbor.CVSSDetails
 	for _, it := range items {

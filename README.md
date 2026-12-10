@@ -70,7 +70,7 @@ version)`.
 | `fix_version` | union of the engines' version lists (split on commas, trimmed), deduplicated, sorted as plain strings |
 | `description` | longest, prefixed with the provenance marker |
 | `links` | union, deduplicated, stable order |
-| `preferred_cvss` | highest base score |
+| `preferred_cvss` | highest V3 score and highest V2 score, each with its vector |
 | `vendor_attributes.CVSS` | per scoring source, union of both engines; same source in both: higher V3 score (then V2, then engine order) |
 | `cwe_ids` | union, sorted |
 | `layer` | first non-empty |
