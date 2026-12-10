@@ -29,12 +29,24 @@ type Execer interface {
 }
 
 // OSExecer runs real processes via os/exec.
-type OSExecer struct{}
+type OSExecer struct {
+	// KillGrace is how long Run waits for the output pipes once the
+	// process was killed because ctx ended; zero means five seconds.
+	KillGrace time.Duration
+}
 
 // Run executes name with args, environment = os.Environ() + env.
-func (OSExecer) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
+func (e OSExecer) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), env...)
+	// CommandContext kills the process when ctx ends. WaitDelay bounds
+	// what happens next: should the engine have left a child behind that
+	// still holds its output pipes, Run gives up on them after this long
+	// instead of blocking past the deadline it was given.
+	cmd.WaitDelay = e.KillGrace
+	if cmd.WaitDelay <= 0 {
+		cmd.WaitDelay = defaultKillGrace
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -43,6 +55,10 @@ func (OSExecer) Run(ctx context.Context, name string, args []string, env []strin
 	}
 	return stdout.Bytes(), nil
 }
+
+// defaultKillGrace is how long OSExecer waits for the output pipes after
+// the process was killed.
+const defaultKillGrace = 5 * time.Second
 
 // Runner scans an artifact and returns Grype's Document.
 type Runner interface {

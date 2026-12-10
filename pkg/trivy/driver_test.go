@@ -82,8 +82,48 @@ func find(t *testing.T, items []harbor.VulnerabilityItem, id, pkg string) harbor
 
 func TestNewDefaults(t *testing.T) {
 	d := New(Options{})
-	if d.Opts.Path != "trivy" || d.Opts.Timeout != 5*time.Minute || !d.Opts.SkipDBUpdate || d.Exec == nil {
+	if d.Opts.Path != "trivy" || d.Opts.Timeout != 5*time.Minute || d.Opts.UpdateDB || d.Exec == nil {
 		t.Fatalf("defaults not applied: %+v exec=%v", d.Opts, d.Exec != nil)
+	}
+}
+
+// The scan-time update default used to be applied only to a completely
+// zero Options value, so a caller that set any field (path, cache dir,
+// timeout, TLS flags: every real caller) silently got the opposite of
+// the documented default. The field is now the inverse, whose zero value
+// is the safe one, and no combination of other fields can change that.
+func TestScanNeverUpdatesTheDatabasesUnlessAsked(t *testing.T) {
+	for name, opts := range map[string]Options{
+		"zero":            {},
+		"path only":       {Path: "/usr/bin/trivy"},
+		"cache dir":       {CacheDir: "/cache"},
+		"timeout":         {Timeout: time.Minute},
+		"tls flags":       {InsecureTLS: true, UseHTTP: true},
+		"everything else": {Path: "/t", Timeout: time.Second, InsecureTLS: true, UseHTTP: true, CacheDir: "/c", MaxDBAge: time.Hour},
+	} {
+		cmd, err := New(opts).BuildCommand(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{EnvSkipDBUpdate, EnvSkipJavaDBUpdate} {
+			if v, ok := envValue(cmd.Env, key); !ok || v != "true" {
+				t.Errorf("%s: %s = %q (present=%v), want true", name, key, v, ok)
+			}
+		}
+	}
+}
+
+// Trivy opens its Java database lazily, the first time it meets a JAR,
+// and would then download it with the registry token of the image pull.
+func TestUpdateDBLetsTrivyUpdateBothDatabases(t *testing.T) {
+	cmd, err := New(Options{UpdateDB: true}).BuildCommand(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{EnvSkipDBUpdate, EnvSkipJavaDBUpdate} {
+		if v, ok := envValue(cmd.Env, key); !ok || v != "false" {
+			t.Errorf("%s = %q (present=%v), want false when UpdateDB is set", key, v, ok)
+		}
 	}
 }
 
@@ -123,6 +163,9 @@ func TestBuildCommandBearer(t *testing.T) {
 	if v, _ := envValue(cmd.Env, EnvSkipDBUpdate); v != "true" {
 		t.Errorf("%s = %q, want true by default", EnvSkipDBUpdate, v)
 	}
+	if v, _ := envValue(cmd.Env, EnvSkipJavaDBUpdate); v != "true" {
+		t.Errorf("%s = %q, want true by default", EnvSkipJavaDBUpdate, v)
+	}
 	// credentials must never appear on the command line
 	if strings.Contains(joined, "tok.en") {
 		t.Error("credentials leaked into argv")
@@ -131,7 +174,7 @@ func TestBuildCommandBearer(t *testing.T) {
 
 func TestBuildCommandBasicAndFlags(t *testing.T) {
 	cred := base64.StdEncoding.EncodeToString([]byte("robot$scanner:s3:cr3t"))
-	d := New(Options{InsecureTLS: true, UseHTTP: true, SkipDBUpdate: false, CacheDir: "/tmp/trivy"})
+	d := New(Options{InsecureTLS: true, UseHTTP: true, UpdateDB: true, CacheDir: "/tmp/trivy"})
 	tt := target
 	tt.Auth = "Basic " + cred
 	cmd, err := d.BuildCommand(tt)
@@ -150,7 +193,7 @@ func TestBuildCommandBasicAndFlags(t *testing.T) {
 		}
 	}
 	if v, _ := envValue(cmd.Env, EnvSkipDBUpdate); v != "false" {
-		t.Errorf("%s = %q, want false when configured", EnvSkipDBUpdate, v)
+		t.Errorf("%s = %q, want false when UpdateDB is set", EnvSkipDBUpdate, v)
 	}
 }
 

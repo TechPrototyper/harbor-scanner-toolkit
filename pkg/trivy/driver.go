@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
@@ -46,7 +47,12 @@ const (
 	EnvNonSSL       = "TRIVY_NON_SSL"
 	EnvNoProgress   = "TRIVY_NO_PROGRESS"
 	EnvSkipDBUpdate = "TRIVY_SKIP_DB_UPDATE"
-	EnvCacheDir     = "TRIVY_CACHE_DIR"
+	// EnvSkipJavaDBUpdate is the Java index database's counterpart of
+	// EnvSkipDBUpdate. Trivy opens that database lazily, the first time
+	// it meets a JAR, and downloads it then unless told not to; see
+	// Options.UpdateDB.
+	EnvSkipJavaDBUpdate = "TRIVY_SKIP_JAVA_DB_UPDATE"
+	EnvCacheDir         = "TRIVY_CACHE_DIR"
 )
 
 // Execer runs an external command; the same contract as pkg/grype's.
@@ -55,47 +61,87 @@ type Execer interface {
 }
 
 // OSExecer runs real processes via os/exec.
-type OSExecer struct{}
+type OSExecer struct {
+	// KillGrace is how long Run waits for the output pipes once the
+	// process was killed because ctx ended; zero means five seconds.
+	KillGrace time.Duration
+}
 
 // Run executes name with args, environment = os.Environ() + env.
-func (OSExecer) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
+func (e OSExecer) Run(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), env...)
+	// CommandContext kills the process when ctx ends. WaitDelay bounds
+	// what happens next: should the engine have left a child behind that
+	// still holds its output pipes, Run gives up on them after this long
+	// instead of blocking past the deadline it was given.
+	cmd.WaitDelay = e.KillGrace
+	if cmd.WaitDelay <= 0 {
+		cmd.WaitDelay = defaultKillGrace
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("run %s: %w: stderr: %s", name, err, stderr.String())
+		return nil, fmt.Errorf("run %s: %w: stderr: %s", name, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
 
+// defaultKillGrace is how long OSExecer waits for the output pipes after
+// the process was killed.
+const defaultKillGrace = 5 * time.Second
+
 // Options configure the CLI driver.
 type Options struct {
-	Path         string        // trivy binary, default "trivy"
-	Timeout      time.Duration // per scan, default 5m
-	InsecureTLS  bool          // TRIVY_INSECURE
-	UseHTTP      bool          // TRIVY_NON_SSL
-	SkipDBUpdate bool          // TRIVY_SKIP_DB_UPDATE (default true: DB refreshed by the container)
-	CacheDir     string        // TRIVY_CACHE_DIR
+	Path        string        // trivy binary, default "trivy"
+	Timeout     time.Duration // per scan, default 5m
+	InsecureTLS bool          // TRIVY_INSECURE
+	UseHTTP     bool          // TRIVY_NON_SSL
+	CacheDir    string        // TRIVY_CACHE_DIR
+
+	// UpdateDB lets Trivy download its vulnerability database and its
+	// Java index database while it scans. The default, false, runs every
+	// scan with TRIVY_SKIP_DB_UPDATE=true and TRIVY_SKIP_JAVA_DB_UPDATE=true:
+	// the databases are put in place before (init container) and between
+	// scans (RefreshDB), never during one.
+	//
+	// The field is deliberately the inverse of what the Trivy flag says,
+	// so that its zero value is the safe choice. It used to be
+	// SkipDBUpdate, whose documented default (true) could not be applied
+	// to a struct that sets any other field, and so every real caller got
+	// false. Why a scan must not update: Trivy hands the registry
+	// credential of the image pull (TRIVY_REGISTRY_TOKEN) to the registry
+	// that serves its databases as well, which answers UNAUTHORIZED, and
+	// Trivy does not retry that; it surfaced as every scan failing about
+	// a day after the databases were fetched.
+	UpdateDB bool
+
+	// MaxDBAge, when positive, makes Scan fail with ErrDBStale if the
+	// vulnerability database was built longer ago than this. Trivy itself
+	// accepts a database of any age once its update is skipped. Ignored
+	// while UpdateDB is set, because then the scan brings its own.
+	MaxDBAge time.Duration
 }
 
 // CLIDriver shells out to the trivy binary.
 type CLIDriver struct {
 	Opts Options
 	Exec Execer
+	// Now is the clock of the database age check; nil means time.Now.
+	Now func() time.Time
+
+	// The database build date, remembered so that the age check does not
+	// start a process per scan.
+	dbMu      sync.Mutex
+	dbBuilt   time.Time
+	dbFetched time.Time
 }
 
 // New returns a CLIDriver with defaults applied (Path "trivy",
-// Timeout 5m, SkipDBUpdate true, OSExecer).
+// Timeout 5m, OSExecer). A scan never updates the databases unless
+// Options.UpdateDB says so.
 func New(opts Options) *CLIDriver {
-	if opts == (Options{}) {
-		// A fully zero Options means "give me the defaults". The zero
-		// value of the bool fields is indistinguishable from an
-		// explicit false, so the SkipDBUpdate default (true) can only
-		// be applied to the zero Options.
-		opts = Options{Path: "trivy", Timeout: 5 * time.Minute, SkipDBUpdate: true}
-	}
 	if opts.Path == "" {
 		opts.Path = "trivy"
 	}
@@ -141,7 +187,9 @@ func splitAuth(auth string) (scheme, credential string) {
 //	args: image --format json --quiet --scanners vuln <ImageRef>
 //	env:  Basic <b64(user:pass)> -> TRIVY_USERNAME/TRIVY_PASSWORD
 //	      Bearer <token>         -> TRIVY_REGISTRY_TOKEN
-//	      TRIVY_NO_PROGRESS=true, TRIVY_SKIP_DB_UPDATE per Options,
+//	      TRIVY_NO_PROGRESS=true,
+//	      TRIVY_SKIP_DB_UPDATE and TRIVY_SKIP_JAVA_DB_UPDATE, both true
+//	      unless Options.UpdateDB,
 //	      TRIVY_INSECURE / TRIVY_NON_SSL when configured,
 //	      TRIVY_CACHE_DIR when set
 //
@@ -154,7 +202,8 @@ func (d *CLIDriver) BuildCommand(t engine.Target) (Command, error) {
 	cmd := Command{Args: []string{"image", "--format", "json", "--quiet", "--scanners", "vuln", ref}}
 	env := []string{
 		EnvNoProgress + "=true",
-		EnvSkipDBUpdate + "=" + strconv.FormatBool(d.Opts.SkipDBUpdate),
+		EnvSkipDBUpdate + "=" + strconv.FormatBool(!d.Opts.UpdateDB),
+		EnvSkipJavaDBUpdate + "=" + strconv.FormatBool(!d.Opts.UpdateDB),
 	}
 	switch scheme, credential := splitAuth(t.Auth); strings.ToLower(scheme) {
 	case "": // anonymous pull, no credential env
