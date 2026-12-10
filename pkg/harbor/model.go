@@ -123,6 +123,84 @@ type CVSSDetails struct {
 	VectorV2 string   `json:"vector_v2,omitempty"`
 }
 
+// AttrCVSS is the vendor_attributes key under which Harbor's portal looks
+// for per-source CVSS scores: Trivy's native shape, one entry per scoring
+// source ("nvd", "redhat", "ghsa", ...). The portal iterates every key of
+// the map and prints "key: value.V3Score" in its CVSS3 column; the field
+// names are case-sensitive.
+const AttrCVSS = "CVSS"
+
+// VendorCVSS is one source's entry in vendor_attributes[AttrCVSS]. Absent
+// scores and vectors are omitted from the JSON.
+type VendorCVSS struct {
+	V3Score  *float64 `json:"V3Score,omitempty"`
+	V3Vector string   `json:"V3Vector,omitempty"`
+	V2Score  *float64 `json:"V2Score,omitempty"`
+	V2Vector string   `json:"V2Vector,omitempty"`
+}
+
+// Empty reports whether the entry carries neither a v3 nor a v2 score.
+func (c VendorCVSS) Empty() bool { return c.V3Score == nil && c.V2Score == nil }
+
+// VendorCVSSMap is the value of vendor_attributes[AttrCVSS], keyed by
+// scoring source.
+type VendorCVSSMap map[string]VendorCVSS
+
+// ParseVendorCVSS reads a vendor_attributes[AttrCVSS] value in either of
+// the forms it can have in memory: the typed VendorCVSSMap a driver
+// produced, or the generic map[string]any that results from decoding a
+// report's JSON (or from a driver that builds the map by hand). Entries
+// that carry no score and values of any other type are skipped; the result
+// is nil when nothing usable remains.
+func ParseVendorCVSS(v any) VendorCVSSMap {
+	out := VendorCVSSMap{}
+	switch m := v.(type) {
+	case VendorCVSSMap:
+		for k, e := range m {
+			if !e.Empty() {
+				out[k] = e
+			}
+		}
+	case map[string]VendorCVSS:
+		for k, e := range m {
+			if !e.Empty() {
+				out[k] = e
+			}
+		}
+	case map[string]map[string]any:
+		for k, e := range m {
+			if c := parseVendorCVSSEntry(e); !c.Empty() {
+				out[k] = c
+			}
+		}
+	case map[string]any:
+		for k, e := range m {
+			if em, ok := e.(map[string]any); ok {
+				if c := parseVendorCVSSEntry(em); !c.Empty() {
+					out[k] = c
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseVendorCVSSEntry(e map[string]any) VendorCVSS {
+	var c VendorCVSS
+	if f, ok := e["V3Score"].(float64); ok {
+		c.V3Score = &f
+	}
+	if f, ok := e["V2Score"].(float64); ok {
+		c.V2Score = &f
+	}
+	c.V3Vector, _ = e["V3Vector"].(string)
+	c.V2Vector, _ = e["V2Vector"].(string)
+	return c
+}
+
 // VulnerabilityItem is one finding in a ScanReport.
 type VulnerabilityItem struct {
 	ID               string         `json:"id"`

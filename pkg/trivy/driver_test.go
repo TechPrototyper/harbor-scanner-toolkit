@@ -353,3 +353,44 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// Harbor's portal renders vendor_attributes.CVSS ({vendor: {V3Score, ...}})
+// in its CVSS3 column. Trivy's own shape is exactly that, so every vendor
+// of the report is carried over under the name Trivy gave it.
+func TestMapWritesVendorCVSSForHarbor(t *testing.T) {
+	rep := &Report{Results: []Result{{Target: "app", Vulnerabilities: []Vulnerability{{
+		VulnerabilityID: "CVE-2020-1", PkgName: "p", InstalledVersion: "1", Severity: "HIGH",
+		CVSS: map[string]CVSS{
+			"nvd":     {V3Vector: "v3-nvd", V3Score: 9.1, V2Vector: "v2-nvd", V2Score: 7.5, V40Vector: "v4", V40Score: 9.9},
+			"redhat":  {V3Vector: "v3-rh", V3Score: 5.0},
+			"bitnami": {V2Vector: "v2-bit", V2Score: 3.0},
+			"ghsa":    {V40Vector: "only-v4", V40Score: 8.0}, // no Harbor field: skipped
+			"empty":   {},
+		},
+	}, {
+		VulnerabilityID: "CVE-2020-2", PkgName: "q", InstalledVersion: "1", Severity: "LOW",
+	}}}}}
+	items := Map(rep)
+	raw, err := json.Marshal(items[0].VendorAttributes[AttrCVSS])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"bitnami":{"V2Score":3,"V2Vector":"v2-bit"},` +
+		`"nvd":{"V3Score":9.1,"V3Vector":"v3-nvd","V2Score":7.5,"V2Vector":"v2-nvd"},` +
+		`"redhat":{"V3Score":5,"V3Vector":"v3-rh"}}`
+	if string(raw) != want {
+		t.Errorf("vendor_attributes.CVSS =\n %s\nwant\n %s", raw, want)
+	}
+	if _, has := items[1].VendorAttributes[AttrCVSS]; has {
+		t.Error("an item without scores must not carry the attribute")
+	}
+}
+
+func TestMapFixtureVendorCVSS(t *testing.T) {
+	items := Map(loadReport(t))
+	it := find(t, items, "CVE-2026-27145", "stdlib")
+	m, ok := it.VendorAttributes[AttrCVSS].(harbor.VendorCVSSMap)
+	if !ok || m["redhat"].V3Score == nil || *m["redhat"].V3Score != 7.5 || m["bitnami"].V3Score == nil || *m["bitnami"].V3Score != 6.5 {
+		t.Fatalf("vendor_attributes.CVSS = %#v", it.VendorAttributes[AttrCVSS])
+	}
+}

@@ -30,6 +30,10 @@ const (
 	AttrTarget   = "target"    // the Trivy result target the finding came from
 	AttrFixState = "fix_state" // Trivy's Status field
 	AttrDataSrc  = "data_source"
+	// AttrCVSS carries the per-source CVSS scores in the shape Harbor's
+	// portal renders (see harbor.VendorCVSS). Trivy's own report uses
+	// that shape natively: one entry per vendor.
+	AttrCVSS = harbor.AttrCVSS
 )
 
 // Environment variables Trivy reads for registry credentials. They are
@@ -259,7 +263,8 @@ func MapSeverity(s string) harbor.Severity {
 //     comes with it); highest V2Score likewise
 //   - cwe_ids = CweIDs
 //   - vendor_attributes: source=trivy, purl, target, fix_state,
-//     data_source, and source_id when the entry's id is not a CVE
+//     data_source, CVSS (every vendor's V3/V2 scores, keyed by vendor as
+//     Trivy names it) and source_id when the entry's id is not a CVE
 func Map(rep *Report) []harbor.VulnerabilityItem {
 	items := make([]harbor.VulnerabilityItem, 0)
 	for _, res := range rep.Results {
@@ -297,6 +302,9 @@ func mapVulnerability(target string, v Vulnerability) harbor.VulnerabilityItem {
 	}
 	if cvss := preferredCVSS(v.CVSS); cvss != nil {
 		item.PreferredCVSS = cvss
+	}
+	if c := vendorCVSS(v.CVSS); c != nil {
+		item.VendorAttributes[AttrCVSS] = c
 	}
 	if v.PkgIdentifier.PURL != "" {
 		item.VendorAttributes[AttrPURL] = v.PkgIdentifier.PURL
@@ -361,4 +369,33 @@ func preferredCVSS(cvss map[string]CVSS) *harbor.CVSSDetails {
 		return nil
 	}
 	return &out
+}
+
+// vendorCVSS turns Trivy's per-vendor CVSS map into
+// vendor_attributes["CVSS"]: the vendor keys are kept as Trivy names them
+// ("nvd", "redhat", "ghsa", "bitnami", ...), each entry holds that
+// vendor's V3 and V2 score and vector. Scores of zero count as absent (as
+// in Trivy's own JSON), CVSS 4.0 has no Harbor field and is left out;
+// vendors without a V3 or V2 score are skipped, and the result is nil when
+// no vendor remains.
+func vendorCVSS(cvss map[string]CVSS) harbor.VendorCVSSMap {
+	out := harbor.VendorCVSSMap{}
+	for vendor, c := range cvss {
+		var e harbor.VendorCVSS
+		if c.V3Score > 0 {
+			score := c.V3Score
+			e.V3Score, e.V3Vector = &score, c.V3Vector
+		}
+		if c.V2Score > 0 {
+			score := c.V2Score
+			e.V2Score, e.V2Vector = &score, c.V2Vector
+		}
+		if !e.Empty() {
+			out[vendor] = e
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

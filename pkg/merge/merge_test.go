@@ -638,3 +638,210 @@ func TestMergeGoldenCWEIDsIncludeGrype(t *testing.T) {
 		}
 	}
 }
+
+// ── vendor_attributes.CVSS ───────────────────────────────────────────
+
+func f64(x float64) *float64 { return &x }
+
+func withCVSS(m harbor.VendorCVSSMap) func(*harbor.VulnerabilityItem) {
+	return func(i *harbor.VulnerabilityItem) { i.VendorAttributes[harbor.AttrCVSS] = m }
+}
+
+func cvssOf(t *testing.T, it harbor.VulnerabilityItem) harbor.VendorCVSSMap {
+	t.Helper()
+	m, ok := it.VendorAttributes[harbor.AttrCVSS].(harbor.VendorCVSSMap)
+	if !ok {
+		t.Fatalf("%s: vendor_attributes.CVSS = %#v", it.ID, it.VendorAttributes[harbor.AttrCVSS])
+	}
+	return m
+}
+
+// Both engines now write vendor_attributes.CVSS. In the flat union of
+// vendor attributes the later engine's map would have replaced the
+// earlier one's; the merged item carries one map holding every scoring
+// source either engine knows.
+func TestMergeVendorCVSSUnionPerSource(t *testing.T) {
+	g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(harbor.VendorCVSSMap{
+		"nvd":  {V3Score: f64(9.8), V3Vector: "g-nvd"},
+		"ghsa": {V3Score: f64(7.0), V3Vector: "g-ghsa"},
+	}))
+	tr := mk("trivy", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(harbor.VendorCVSSMap{
+		"nvd":    {V3Score: f64(9.1), V3Vector: "t-nvd", V2Score: f64(7.5), V2Vector: "t-nvd-2"},
+		"redhat": {V3Score: f64(7.5), V3Vector: "t-rh"},
+	}))
+	it := Merge(two(g, tr), testOptions())[0]
+	got := cvssOf(t, it)
+	if len(got) != 3 {
+		t.Fatalf("want the union nvd, ghsa, redhat: %v", got)
+	}
+	if e := got["nvd"]; *e.V3Score != 9.8 || e.V3Vector != "g-nvd" || e.V2Score != nil {
+		t.Errorf("same source: the higher V3Score wins as a whole entry (grype 9.8): %+v", e)
+	}
+	if got["ghsa"].V3Vector != "g-ghsa" || got["redhat"].V3Vector != "t-rh" {
+		t.Errorf("sources known to one engine only must survive: %v", got)
+	}
+	// one key, one map: nothing nested twice
+	raw, _ := json.Marshal(it.VendorAttributes)
+	if strings.Count(string(raw), `"CVSS"`) != 1 {
+		t.Errorf("CVSS must appear exactly once: %s", raw)
+	}
+	// Harbor renders "key: value.V3Score" for every key
+	var holder struct {
+		CVSS map[string]map[string]any `json:"CVSS"`
+	}
+	if err := json.Unmarshal(raw, &holder); err != nil || holder.CVSS["redhat"]["V3Score"] != 7.5 {
+		t.Errorf("portal read failed: %v %s", err, raw)
+	}
+}
+
+func TestMergeVendorCVSSTieBreaks(t *testing.T) {
+	entry := func(v3, v2 float64, tag string) harbor.VendorCVSS {
+		e := harbor.VendorCVSS{V3Vector: tag}
+		if v3 > 0 {
+			e.V3Score = f64(v3)
+		}
+		if v2 > 0 {
+			e.V2Score = f64(v2)
+		}
+		return e
+	}
+	for name, c := range map[string]struct {
+		g, tr harbor.VendorCVSS
+		want  string
+	}{
+		"higher v3 from trivy":         {entry(7, 0, "g"), entry(8, 0, "t"), "t"},
+		"higher v3 from grype":         {entry(8, 0, "g"), entry(7, 0, "t"), "g"},
+		"v3 tie: higher v2":            {entry(8, 4, "g"), entry(8, 6, "t"), "t"},
+		"v3 tie, v2 tie: engine order": {entry(8, 5, "g"), entry(8, 5, "t"), "g"},
+		"a v3 beats none":              {entry(0, 9, "g"), entry(1, 0, "t"), "t"},
+		"both without v3: higher v2":   {entry(0, 3, "g"), entry(0, 4, "t"), "t"},
+	} {
+		g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(harbor.VendorCVSSMap{"nvd": c.g}))
+		tr := mk("trivy", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(harbor.VendorCVSSMap{"nvd": c.tr}))
+		res := two(g, tr)
+		got := cvssOf(t, Merge(res, testOptions())[0])["nvd"]
+		if got.V3Vector != c.want {
+			t.Errorf("%s: kept %q, want %q", name, got.V3Vector, c.want)
+		}
+		// the engine order in the input slice must not matter
+		got = cvssOf(t, Merge([]engine.Result{res[1], res[0]}, testOptions())[0])["nvd"]
+		if got.V3Vector != c.want {
+			t.Errorf("%s (swapped input): kept %q, want %q", name, got.V3Vector, c.want)
+		}
+	}
+}
+
+func TestMergeVendorCVSSOneEngineOnly(t *testing.T) {
+	m := harbor.VendorCVSSMap{"nvd": {V3Score: f64(5), V3Vector: "x"}}
+	// only the later engine in sorted order has it: it must not be lost
+	tr := mk("trivy", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(m))
+	g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh)
+	if got := cvssOf(t, Merge(two(g, tr), testOptions())[0]); got["nvd"].V3Vector != "x" {
+		t.Errorf("trivy-only CVSS lost: %v", got)
+	}
+	// only the earlier engine has it: the later engine's absence must not erase it
+	g2 := mk("grype", "CVE-2", "p", "1", harbor.SevHigh, withCVSS(m))
+	tr2 := mk("trivy", "CVE-2", "p", "1", harbor.SevHigh)
+	if got := cvssOf(t, Merge(two(g2, tr2), testOptions())[0]); got["nvd"].V3Vector != "x" {
+		t.Errorf("grype-only CVSS lost: %v", got)
+	}
+	// neither has one: no attribute
+	n := Merge(two(mk("grype", "CVE-3", "p", "1", harbor.SevLow), mk("trivy", "CVE-3", "p", "1", harbor.SevLow)), testOptions())[0]
+	if _, has := n.VendorAttributes[harbor.AttrCVSS]; has {
+		t.Errorf("no scores anywhere: no attribute, got %v", n.VendorAttributes[harbor.AttrCVSS])
+	}
+}
+
+// A third-party driver may build the attribute as plain maps, and a
+// report that went through JSON comes back as map[string]any.
+func TestMergeVendorCVSSAcceptsGenericMaps(t *testing.T) {
+	generic := map[string]any{
+		"nvd":    map[string]any{"V3Score": 6.0, "V3Vector": "gen"},
+		"skip":   map[string]any{"V3Vector": "no score at all"},
+		"broken": "not a map",
+	}
+	g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh, func(i *harbor.VulnerabilityItem) { i.VendorAttributes[harbor.AttrCVSS] = generic })
+	tr := mk("trivy", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(harbor.VendorCVSSMap{"redhat": {V3Score: f64(5), V3Vector: "t"}}))
+	got := cvssOf(t, Merge(two(g, tr), testOptions())[0])
+	if len(got) != 2 || got["nvd"].V3Vector != "gen" || got["redhat"].V3Vector != "t" {
+		t.Errorf("merged = %v", got)
+	}
+}
+
+func TestMergeVendorCVSSDoesNotAliasInput(t *testing.T) {
+	in := harbor.VendorCVSSMap{"nvd": {V3Score: f64(5), V3Vector: "x"}}
+	g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh, withCVSS(in))
+	out := Merge([]engine.Result{{Engine: "grype", Items: []harbor.VulnerabilityItem{g}}}, testOptions())[0]
+	*cvssOf(t, out)["nvd"].V3Score = 99
+	if *in["nvd"].V3Score != 5 {
+		t.Error("merging must not hand out the driver's score pointers")
+	}
+}
+
+// On the golden data (two real reports, 115 findings): every source key
+// of either engine is in the merged map, each key holds the better of the
+// two engines' entries, and the attribute appears once per item. Neither
+// engine wrote the attribute before; now 111 of the 115 merged findings
+// carry it (the other four are unscored in both reports).
+func TestMergeGoldenVendorCVSS(t *testing.T) {
+	res := goldenResults(t)
+	items := Merge(res, testOptions())
+	opts := testOptions()
+	perKey := map[Key]map[string]harbor.VendorCVSS{} // best entry per source key, by hand
+	keysOf := map[Key]map[string]bool{}
+	for _, r := range res { // engines sorted: grype, trivy
+		for _, it := range r.Items {
+			k := KeyOf(it, opts)
+			if perKey[k] == nil {
+				perKey[k], keysOf[k] = map[string]harbor.VendorCVSS{}, map[string]bool{}
+			}
+			for src, e := range harbor.ParseVendorCVSS(it.VendorAttributes[harbor.AttrCVSS]) {
+				keysOf[k][src] = true
+				if cur, ok := perKey[k][src]; !ok || betterCVSS(e, cur) {
+					perKey[k][src] = e
+				}
+			}
+		}
+	}
+	var with int
+	for _, it := range items {
+		want := perKey[KeyOf(it, opts)]
+		raw, present := it.VendorAttributes[harbor.AttrCVSS]
+		if len(want) == 0 {
+			if present {
+				t.Errorf("%s %s: attribute without any source score: %v", it.ID, it.Pkg, raw)
+			}
+			continue
+		}
+		with++
+		got := cvssOf(t, it)
+		if len(got) != len(want) {
+			t.Errorf("%s %s: sources %d, want %d", it.ID, it.Pkg, len(got), len(want))
+		}
+		for src, e := range want {
+			if !reflect.DeepEqual(got[src], e) {
+				t.Errorf("%s %s [%s]: %+v, want %+v", it.ID, it.Pkg, src, got[src], e)
+			}
+		}
+	}
+	if with != 111 {
+		t.Errorf("findings with vendor_attributes.CVSS = %d, want 111", with)
+	}
+	// both engines contribute source names: Trivy's nvd/redhat/ghsa/bitnami and Grype's
+	seen := map[string]bool{}
+	for _, it := range items {
+		for src := range cvssOf0(it) {
+			seen[src] = true
+		}
+	}
+	for _, src := range []string{"nvd", "redhat", "ghsa", "bitnami"} {
+		if !seen[src] {
+			t.Errorf("source %q missing from the golden report", src)
+		}
+	}
+}
+
+func cvssOf0(it harbor.VulnerabilityItem) harbor.VendorCVSSMap {
+	m, _ := it.VendorAttributes[harbor.AttrCVSS].(harbor.VendorCVSSMap)
+	return m
+}

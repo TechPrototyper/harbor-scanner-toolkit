@@ -105,7 +105,10 @@ func KeyOf(it harbor.VulnerabilityItem, opts Options) Key {
 //   - cwe_ids: union, sorted
 //   - layer: first non-empty
 //   - vendor_attributes: flat union plus sources, severity_by_source,
-//     ids_by_source, fix_by_source
+//     ids_by_source, fix_by_source. The one exception to the flat union is
+//     "CVSS" (harbor.AttrCVSS), which Harbor's portal renders per scoring
+//     source: it is merged per source key into a single map, see
+//     mergeVendorCVSS
 //
 // Failed results are ignored here; the caller decides whether a failed
 // engine fails the whole scan. Output is sorted by severity descending,
@@ -255,6 +258,11 @@ func mergeKey(k Key, byEngine map[string][]harbor.VulnerabilityItem, allNames []
 			if key == AttrSource || key == AttrSourceID {
 				continue
 			}
+			// CVSS is merged per scoring source below; in the flat union the
+			// later engine's map would replace the earlier one's.
+			if key == harbor.AttrCVSS {
+				continue
+			}
 			attrs[key] = v
 		}
 	}
@@ -266,6 +274,9 @@ func mergeKey(k Key, byEngine map[string][]harbor.VulnerabilityItem, allNames []
 		severityBySrc[name] = string(rep.Severity)
 		idsBySrc[name] = engineID(rep)
 		fixBySrc[name] = rep.FixVersion
+	}
+	if c := mergeVendorCVSS(items); c != nil {
+		attrs[harbor.AttrCVSS] = c
 	}
 	attrs[AttrSources] = contribNames
 	attrs[AttrSeverityBySrc] = severityBySrc
@@ -356,6 +367,70 @@ func mergeCVSS(items []harbor.VulnerabilityItem) *harbor.CVSSDetails {
 		return nil
 	}
 	return &d
+}
+
+// mergeVendorCVSS unions the engines' vendor_attributes["CVSS"] maps per
+// scoring source: Harbor's portal iterates the map and prints one
+// "source: V3Score" per key, so the merged item carries one map holding
+// every source either engine knows (Trivy's "nvd", "redhat", "ghsa", ...
+// next to Grype's, which use the same names where the source is the same).
+//
+// When both engines have an entry for the same source key, the entry with
+// the higher V3Score is kept as a whole (a missing V3Score ranks below any
+// score); equal V3Scores are decided by the higher V2Score; a remaining
+// tie by the fixed fold order, i.e. the engine whose name sorts first.
+// items arrive in that fold order. nil when no engine reported any.
+func mergeVendorCVSS(items []harbor.VulnerabilityItem) harbor.VendorCVSSMap {
+	out := harbor.VendorCVSSMap{}
+	for _, it := range items {
+		for source, e := range harbor.ParseVendorCVSS(it.VendorAttributes[harbor.AttrCVSS]) {
+			if cur, ok := out[source]; !ok || betterCVSS(e, cur) {
+				out[source] = copyVendorCVSS(e)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// betterCVSS reports whether a ranks strictly above b: higher V3Score,
+// then higher V2Score; an absent score ranks below every present one.
+func betterCVSS(a, b harbor.VendorCVSS) bool {
+	if c := cmpScore(a.V3Score, b.V3Score); c != 0 {
+		return c > 0
+	}
+	return cmpScore(a.V2Score, b.V2Score) > 0
+}
+
+func cmpScore(a, b *float64) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	case *a > *b:
+		return 1
+	case *a < *b:
+		return -1
+	}
+	return 0
+}
+
+// copyVendorCVSS detaches the entry from the input item's pointers.
+func copyVendorCVSS(e harbor.VendorCVSS) harbor.VendorCVSS {
+	if e.V3Score != nil {
+		s := *e.V3Score
+		e.V3Score = &s
+	}
+	if e.V2Score != nil {
+		s := *e.V2Score
+		e.V2Score = &s
+	}
+	return e
 }
 
 // provenancePrefix builds the description prefix per

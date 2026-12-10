@@ -67,10 +67,11 @@ version)`.
 | Field | Rule |
 |---|---|
 | `severity` | highest wins |
-| `fix_version` | union of the version lists, deduplicated, sorted |
+| `fix_version` | union of the engines' version lists (split on commas, trimmed), deduplicated, sorted as plain strings |
 | `description` | longest, prefixed with the provenance marker |
 | `links` | union, deduplicated, stable order |
 | `preferred_cvss` | highest base score |
+| `vendor_attributes.CVSS` | per scoring source, union of both engines; same source in both: higher V3 score (then V2, then engine order) |
 | `cwe_ids` | union, sorted |
 | `layer` | first non-empty |
 
@@ -87,6 +88,31 @@ reports rather than guessed:
 
 The same normalisation also folds duplicates **within** one engine: in that
 measured report Grype produced 163 matches for 115 distinct findings.
+
+## CVSS in Harbor's portal
+
+Harbor's UI shows the vulnerability column "CVSS3" by iterating
+`vendor_attributes.CVSS` and printing `<source>: <V3Score>` for every key,
+so the drivers write that map in Trivy's native shape,
+`{"nvd": {"V3Score": 9.8, "V3Vector": "...", "V2Score": ..., "V2Vector": "..."}}`
+(field names are case-sensitive, absent fields are omitted).
+`preferred_cvss` stays as the machine-readable summary.
+
+Trivy's vendor keys are kept as Trivy names them. Grype names a score's
+source inconsistently, so the Grype driver maps it: `nvd@nist.gov` is
+`nvd`; any other non-empty source keeps its name; an empty source (Grype
+leaves it empty for GitHub advisory and distro vendor scores) is named after
+the namespace of the record it came from: `nvd:*` is `nvd`, `github:*` is
+`ghsa`, `<distro>:distro:...` is the distro (`rhel` is `redhat`), anything
+else is `grype`. CVSS 4.0 has no field in Harbor's model; a v4-only
+finding stays without a score.
+
+When Grype's vulnerability record has no 3.x/2.x score (distro namespaces
+often have none), the score and the description come from the related NVD
+record: the one with the same ID as the reported finding, or, for an advisory
+that covers several CVEs, the related record with the highest v3 score.
+The description is only borrowed when it unambiguously belongs to the
+finding.
 
 ## Provenance
 

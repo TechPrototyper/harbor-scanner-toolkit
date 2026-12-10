@@ -181,8 +181,10 @@ func TestMapPrefersCVEOverGHSA(t *testing.T) {
 	if !has("https://github.com/advisories/GHSA-8jgm-h7xq-8rr6") || !has("https://nvd.nist.gov/vuln/detail/CVE-2024-24790") {
 		t.Errorf("links = %v", g.Links)
 	}
-	if g.PreferredCVSS != nil {
-		t.Errorf("no CVSS on the match itself: preferred_cvss must be nil, got %+v", g.PreferredCVSS)
+	// the match carries no CVSS of its own; the related record with the
+	// reported ID (CVE-2024-24790, nvd:cpe) does
+	if g.PreferredCVSS == nil || g.PreferredCVSS.ScoreV3 == nil || *g.PreferredCVSS.ScoreV3 != 9.8 {
+		t.Errorf("preferred_cvss must come from the related CVE record: %+v", g.PreferredCVSS)
 	}
 }
 
