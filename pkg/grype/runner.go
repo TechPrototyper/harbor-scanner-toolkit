@@ -357,6 +357,23 @@ func (r *CLIRunner) dbBuiltOrZero(ctx context.Context) time.Time {
 // EngineName is the registry name and provenance source of this driver.
 const EngineName = "grype"
 
+var _ engine.DBRefresher = (*CLIRunner)(nil)
+
+// RefreshDB implements engine.DBRefresher with `grype db update`. The
+// command needs no registry credential and is given none: Grype fetches
+// its database over plain HTTPS from its own listing, and the explicit
+// command works whatever GRYPE_DB_AUTO_UPDATE says. The caller bounds it
+// with ctx and keeps scans away while it runs: Grype replaces the
+// database by deleting the old directory and renaming the new one into
+// place, so a scan that starts in between finds no database at all.
+func (r *CLIRunner) RefreshDB(ctx context.Context) error {
+	_, err := r.Exec.Run(ctx, r.Opts.Path, []string{"db", "update"}, []string{EnvCheckAppUpdate + "=false"})
+	if err != nil {
+		return fmt.Errorf("grype db update: %w", err)
+	}
+	return nil
+}
+
 // Info implements engine.Driver: the Grype version and the DB build date
 // (RFC 3339, empty when the date is unavailable). The date is read afresh
 // on every call, so the owner of the call (pkg/api caches it for

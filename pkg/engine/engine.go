@@ -46,6 +46,20 @@ type Driver interface {
 	Scan(ctx context.Context, t Target) ([]harbor.VulnerabilityItem, error)
 }
 
+// DBRefresher is an optional capability of a Driver: an engine that keeps
+// a vulnerability database on disk can bring it up to date on request.
+// The caller must keep scans away while it runs (see package dbrefresh):
+// engines replace their database files in place, and none of them locks
+// them against a concurrent reader.
+//
+// RefreshDB returns when the database is current or the attempt failed;
+// on failure the previous database is still in place. The caller supplies
+// the deadline through ctx. A returned error carries the engine's own
+// message, stderr included.
+type DBRefresher interface {
+	RefreshDB(ctx context.Context) error
+}
+
 // ErrDuplicateInitial is returned by Register when two engines would
 // share a provenance initial (the prefix would become ambiguous).
 var ErrDuplicateInitial = errors.New("engine: duplicate provenance initial")

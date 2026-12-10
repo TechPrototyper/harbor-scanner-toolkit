@@ -235,6 +235,67 @@ func (d *CLIDriver) BuildCommand(t engine.Target) (Command, error) {
 	return cmd, nil
 }
 
+var _ engine.DBRefresher = (*CLIDriver)(nil)
+
+// refreshEnv is the environment of the database download commands, on top
+// of the process environment. Unlike a scan it carries no registry
+// credential, and says so explicitly: the databases come from public
+// registries, which reject the token of an unrelated registry (that is the
+// failure UpdateDB=false avoids), and an operator's TRIVY_USERNAME,
+// TRIVY_PASSWORD or TRIVY_REGISTRY_TOKEN must not be sent there either. An
+// empty value counts as unset for Trivy. The TLS options of the scan
+// registry (TRIVY_INSECURE, TRIVY_NON_SSL) do not apply to the database
+// registries and are left out as well.
+func (d *CLIDriver) refreshEnv() []string {
+	env := []string{
+		EnvNoProgress + "=true",
+		EnvSkipDBUpdate + "=false",
+		EnvSkipJavaDBUpdate + "=false",
+		EnvUsername + "=",
+		EnvPassword + "=",
+		EnvToken + "=",
+	}
+	if d.Opts.CacheDir != "" {
+		env = append(env, EnvCacheDir+"="+d.Opts.CacheDir)
+	}
+	return env
+}
+
+// RefreshDB implements engine.DBRefresher: it runs the commands that
+// download the vulnerability database and the Java index database, the
+// same two the init containers of the Helm chart run:
+//
+//	trivy image --download-db-only --quiet
+//	trivy image --download-java-db-only --quiet
+//
+// They are two commands because Trivy stops after the first of the two
+// flags it meets. Each one only downloads when the database it has is due
+// (Trivy compares the NextUpdate date in the database's metadata, so a
+// short refresh interval does not make Trivy fetch more often than that).
+// The Java database is tried even when the first command failed, so one
+// outage does not starve the other database; the error then names both.
+func (d *CLIDriver) RefreshDB(ctx context.Context) error {
+	env := d.refreshEnv()
+	var errs []error
+	for _, step := range []struct{ what, flag string }{
+		{"vulnerability database", "--download-db-only"},
+		{"Java index database", "--download-java-db-only"},
+	} {
+		if _, err := d.Exec.Run(ctx, d.Opts.Path, []string{"image", step.flag, "--quiet"}, env); err != nil {
+			errs = append(errs, fmt.Errorf("trivy image %s (%s): %w", step.flag, step.what, err))
+		}
+	}
+	d.forgetDBBuilt() // whichever of the two moved, the remembered date may be out of date
+	return errors.Join(errs...)
+}
+
+// forgetDBBuilt drops the remembered database build date.
+func (d *CLIDriver) forgetDBBuilt() {
+	d.dbMu.Lock()
+	d.dbFetched = time.Time{}
+	d.dbMu.Unlock()
+}
+
 // versionOutput is the subset of `trivy version --format json` we consume.
 type versionOutput struct {
 	Version         string `json:"Version"`

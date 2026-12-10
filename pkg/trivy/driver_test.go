@@ -437,3 +437,104 @@ func TestMapFixtureVendorCVSS(t *testing.T) {
 		t.Fatalf("vendor_attributes.CVSS = %#v", it.VendorAttributes[AttrCVSS])
 	}
 }
+
+// recExec records every call, so that a method that runs several commands
+// can be checked command by command.
+type recExec struct {
+	calls []execCall
+	fail  map[string]error // by the flag that selects the command
+}
+
+type execCall struct {
+	name string
+	args []string
+	env  []string
+}
+
+func (r *recExec) Run(_ context.Context, name string, args []string, env []string) ([]byte, error) {
+	r.calls = append(r.calls, execCall{name, args, env})
+	for _, a := range args {
+		if err := r.fail[a]; err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func TestRefreshDBRunsTheInitContainerCommandsWithoutRegistryCredentials(t *testing.T) {
+	re := &recExec{}
+	d := New(Options{Path: "/usr/bin/trivy", CacheDir: "/cache", InsecureTLS: true, UseHTTP: true, MaxDBAge: time.Hour})
+	d.Exec = re
+	if err := d.RefreshDB(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(re.calls) != 2 {
+		t.Fatalf("want two commands (vulnerability DB, Java DB), got %d: %+v", len(re.calls), re.calls)
+	}
+	wantArgs := [][]string{
+		{"image", "--download-db-only", "--quiet"},
+		{"image", "--download-java-db-only", "--quiet"},
+	}
+	for i, c := range re.calls {
+		if c.name != "/usr/bin/trivy" || strings.Join(c.args, " ") != strings.Join(wantArgs[i], " ") {
+			t.Errorf("call %d = %s %v, want %v", i, c.name, c.args, wantArgs[i])
+		}
+		for key, want := range map[string]string{
+			EnvSkipDBUpdate:     "false", // an operator's skip setting must not turn the refresh into a no-op
+			EnvSkipJavaDBUpdate: "false",
+			EnvCacheDir:         "/cache",
+			EnvNoProgress:       "true",
+		} {
+			if v, ok := envValue(c.env, key); !ok || v != want {
+				t.Errorf("call %d: %s = %q (present=%v), want %q", i, key, v, ok, want)
+			}
+		}
+		// No registry credential reaches the database registries: the
+		// variables are either absent or empty (which Trivy treats as unset).
+		for _, key := range []string{EnvUsername, EnvPassword, EnvToken} {
+			if v, _ := envValue(c.env, key); v != "" {
+				t.Errorf("call %d: %s = %q, must carry no credential", i, key, v)
+			}
+		}
+		// The TLS relaxations belong to the Harbor registry, not to the
+		// registries the databases come from.
+		for _, key := range []string{EnvInsecure, EnvNonSSL} {
+			if _, ok := envValue(c.env, key); ok {
+				t.Errorf("call %d: %s must not apply to the database download", i, key)
+			}
+		}
+	}
+}
+
+func TestRefreshDBTriesTheJavaDBEvenWhenTheFirstFails(t *testing.T) {
+	re := &recExec{fail: map[string]error{"--download-db-only": errors.New("UNAUTHORIZED: db registry")}}
+	d := New(Options{})
+	d.Exec = re
+	err := d.RefreshDB(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "UNAUTHORIZED: db registry") {
+		t.Fatalf("the engine's message must surface, got %v", err)
+	}
+	if len(re.calls) != 2 {
+		t.Fatalf("the Java DB must still be attempted, calls = %d", len(re.calls))
+	}
+
+	re = &recExec{fail: map[string]error{"--download-java-db-only": errors.New("java db down")}}
+	d.Exec = re
+	if err := d.RefreshDB(context.Background()); err == nil || !strings.Contains(err.Error(), "java db down") {
+		t.Fatalf("a Java DB failure must surface too, got %v", err)
+	}
+}
+
+func TestRefreshDBHonoursTheDeadline(t *testing.T) {
+	d := New(Options{})
+	d.Exec = &stubExec{delay: 2 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := d.RefreshDB(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("deadline not honoured")
+	}
+}

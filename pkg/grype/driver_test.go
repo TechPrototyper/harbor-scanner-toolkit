@@ -191,3 +191,49 @@ func TestDriverHonoursMapperOptions(t *testing.T) {
 	}
 	t.Errorf("PreferCVE=false must keep the GHSA id, got %v", ids)
 }
+
+// The refresher runs the same command the chart's init container runs,
+// with no registry credential: Grype fetches its database from its own
+// listing over HTTPS.
+func TestRefreshDBRunsGrypeDBUpdate(t *testing.T) {
+	var gotName string
+	var gotArgs, gotEnv []string
+	r := NewCLIRunner(CLIOptions{Path: "/usr/bin/grype"})
+	r.Exec = execFunc(func(_ context.Context, name string, args, env []string) ([]byte, error) {
+		gotName, gotArgs, gotEnv = name, args, env
+		return nil, nil
+	})
+	if err := r.RefreshDB(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "/usr/bin/grype" || strings.Join(gotArgs, " ") != "db update" {
+		t.Errorf("ran %s %v, want /usr/bin/grype db update", gotName, gotArgs)
+	}
+	joined := strings.Join(gotEnv, "\n")
+	if !strings.Contains(joined, EnvCheckAppUpdate+"=false") {
+		t.Errorf("env %q must switch the application update check off", gotEnv)
+	}
+	for _, key := range []string{EnvAuthToken, EnvAuthUsername, EnvAuthPassword, EnvAuthAuthority} {
+		if strings.Contains(joined, key) {
+			t.Errorf("env carries %s: no registry credential belongs to a database update", key)
+		}
+	}
+}
+
+func TestRefreshDBSurfacesGrypesMessage(t *testing.T) {
+	r := NewCLIRunner(CLIOptions{})
+	r.Exec = execFunc(func(context.Context, string, []string, []string) ([]byte, error) {
+		return nil, errors.New("run grype: exit status 1: stderr: failed to download vulnerability DB")
+	})
+	err := r.RefreshDB(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "failed to download vulnerability DB") {
+		t.Fatalf("stderr must reach the caller, got %v", err)
+	}
+}
+
+// execFunc adapts a function to Execer.
+type execFunc func(ctx context.Context, name string, args, env []string) ([]byte, error)
+
+func (f execFunc) Run(ctx context.Context, name string, args, env []string) ([]byte, error) {
+	return f(ctx, name, args, env)
+}
