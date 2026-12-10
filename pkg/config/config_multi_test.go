@@ -26,7 +26,7 @@ func TestMultiEngineDefaults(t *testing.T) {
 	if c.TrivyPath != "trivy" {
 		t.Errorf("trivy path = %q", c.TrivyPath)
 	}
-	if c.DBRefreshInterval != 12*time.Hour {
+	if c.DBRefreshInterval != 6*time.Hour {
 		t.Errorf("db refresh interval = %v", c.DBRefreshInterval)
 	}
 }
