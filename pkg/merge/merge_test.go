@@ -498,3 +498,96 @@ func TestMergePrefixFallsBackToEngineName(t *testing.T) {
 		t.Errorf("description = %q, want (G) derived from the engine name", it.Description)
 	}
 }
+
+// Trivy reports several release branches as one comma-separated string,
+// Grype (since it uses suggestedVersion) a single version. The merge must
+// split, trim and deduplicate, and the result must not depend on which
+// engine said what or on the order the engines are given in.
+func TestMergeFixVersionSplitsAndDeduplicates(t *testing.T) {
+	fix := func(v string) func(*harbor.VulnerabilityItem) {
+		return func(i *harbor.VulnerabilityItem) { i.FixVersion = v }
+	}
+	cases := []struct {
+		name, grype, trivy, want string
+	}{
+		{"branch list contains grype's suggestion", "21.0.13.1", "17.0.21.1, 21.0.13.1", "17.0.21.1,21.0.13.1"},
+		{"identical single versions", "1.3.1", "1.3.1", "1.3.1"},
+		{"disjoint versions", "1.3.1", "2.0.0", "1.3.1,2.0.0"},
+		{"stray spaces and empty parts", " 1.2 ", "1.2,, 1.3 ,", "1.2,1.3"},
+		{"only one engine has a fix", "", "4.5.6", "4.5.6"},
+		{"neither has a fix", "", "", ""},
+		{"documented order is byte-wise", "1.9.0", "1.10.0", "1.10.0,1.9.0"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			g := mk("grype", "CVE-1", "p", "1", harbor.SevHigh, fix(c.grype))
+			tr := mk("trivy", "CVE-1", "p", "1", harbor.SevHigh, fix(c.trivy))
+			res := two(g, tr)
+			got := Merge(res, testOptions())[0].FixVersion
+			if got != c.want {
+				t.Errorf("fix_version = %q, want %q", got, c.want)
+			}
+			swapped := Merge([]engine.Result{res[1], res[0]}, testOptions())[0].FixVersion
+			if swapped != got {
+				t.Errorf("engine order changed the result: %q vs %q", swapped, got)
+			}
+		})
+	}
+}
+
+// On the golden data: no merged fix_version repeats a version, and every
+// version Grype suggests is one of the versions Trivy lists for the same
+// finding, so the union adds nothing twice. Since Grype's suggestedVersion
+// is used, fix_by_source[grype] names the branch the installed package is
+// on: stdlib 1.26.2 is told 1.26.3, not the older branch's 1.25.10.
+func TestMergeGoldenFixVersions(t *testing.T) {
+	items := Merge(goldenResults(t), testOptions())
+	var checked int
+	for _, it := range items {
+		parts := strings.Split(it.FixVersion, ",")
+		seen := map[string]bool{}
+		for _, p := range parts {
+			if p != "" && seen[p] {
+				t.Errorf("%s %s: fix_version %q repeats %q", it.ID, it.Pkg, it.FixVersion, p)
+			}
+			seen[p] = true
+		}
+		by, _ := it.VendorAttributes[AttrFixBySrc].(map[string]string)
+		if by["grype"] == "" || by["trivy"] == "" {
+			continue
+		}
+		checked++
+		trivyList := map[string]bool{}
+		for _, p := range strings.Split(by["trivy"], ",") {
+			trivyList[strings.TrimSpace(p)] = true
+		}
+		if !trivyList[by["grype"]] {
+			t.Errorf("%s %s: grype suggests %q, trivy lists %q", it.ID, it.Pkg, by["grype"], by["trivy"])
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no finding carries a fix from both engines; the check proved nothing")
+	}
+	for _, c := range []struct{ id, pkg, version, merged, grype string }{
+		{"CVE-2026-33811", "stdlib", "1.26.2", "1.25.10,1.26.3", "1.26.3"},
+		{"CVE-2026-33818", "stdlib", "1.26.2", "1.25.13,1.26.6,1.27.0-rc.3", "1.26.6"},
+		{"CVE-2026-39817", "stdlib", "1.26.2", "1.26.3", "1.26.3"}, // grype only; was 1.25.10
+		{"CVE-2026-41178", "go.opentelemetry.io/otel", "1.43.0", "1.44.0", "1.44.0"},
+	} {
+		var found bool
+		for _, it := range items {
+			if it.ID != c.id || it.Pkg != c.pkg || it.Version != c.version {
+				continue
+			}
+			found = true
+			by, _ := it.VendorAttributes[AttrFixBySrc].(map[string]string)
+			if it.FixVersion != c.merged || by["grype"] != c.grype {
+				t.Errorf("%s: fix_version %q (want %q), fix_by_source[grype] %q (want %q)",
+					c.id, it.FixVersion, c.merged, by["grype"], c.grype)
+			}
+		}
+		if !found {
+			t.Errorf("%s %s %s not in the merged report", c.id, c.pkg, c.version)
+		}
+	}
+}

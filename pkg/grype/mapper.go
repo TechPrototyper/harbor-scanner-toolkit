@@ -51,7 +51,11 @@ const (
 //   - one item per (id, package, version); duplicates are merged, links
 //     unioned, first layer kept
 //   - severity mapped 1:1 (Critical/High/Medium/Low/Negligible/Unknown)
-//   - fix_version = first fix.versions entry, empty otherwise
+//   - fix_version = the first non-empty matchDetails[].fix.suggestedVersion
+//     (Grype's own "smallest fix above the installed version", computed with
+//     its comparator for every ecosystem, available since v0.89); without
+//     one, the first fix.versions entry, which is the oldest branch's fix
+//     because Grype sorts that list ascending; empty if there is no fix
 //   - links = dataSource first, then urls, deduplicated, in order
 //   - preferred_cvss from the first CVSS 3.x and first CVSS 2.x entry
 //   - cwe_ids from cwes
@@ -60,15 +64,27 @@ const (
 func (m *Mapper) Map(doc *Document, artifact harbor.Artifact) *harbor.ScanReport {
 	items := make([]harbor.VulnerabilityItem, 0, len(doc.Matches))
 	index := make(map[itemKey]int, len(doc.Matches))
+	// suggested[i] records that items[i].FixVersion came from Grype's
+	// suggestedVersion, which outranks the fix.versions fallback.
+	suggested := make([]bool, 0, len(doc.Matches))
 	for _, match := range doc.Matches {
 		id := pickID(match, m.Options.PreferCVE)
 		key := itemKey{ID: id, Pkg: match.Artifact.Name, Version: match.Artifact.Version}
 		if i, ok := index[key]; ok {
 			items[i].Links = unionLinks(items[i].Links, matchLinks(match))
+			// Duplicates of one finding (e.g. a distro match and a CPE
+			// match) fold into the first; a suggestion found only on a
+			// later duplicate must not be lost behind the fallback.
+			if !suggested[i] {
+				if v := suggestedVersion(match); v != "" {
+					items[i].FixVersion, suggested[i] = v, true
+				}
+			}
 			continue
 		}
 		index[key] = len(items)
 		items = append(items, newItem(match, id))
+		suggested = append(suggested, suggestedVersion(match) != "")
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Severity.Rank() != items[j].Severity.Rank() {
@@ -142,7 +158,7 @@ func newItem(match Match, id string) harbor.VulnerabilityItem {
 		ID:               id,
 		Pkg:              a.Name,
 		Version:          a.Version,
-		FixVersion:       firstFixVersion(v.Fix.Versions),
+		FixVersion:       fixVersion(match),
 		Severity:         MapSeverity(v.Severity),
 		Description:      v.Description,
 		Links:            matchLinks(match),
@@ -254,6 +270,29 @@ func cweIDs(cwes []CWE) []string {
 		ids = append(ids, c.ID)
 	}
 	return ids
+}
+
+// fixVersion is the version to report as the fix: Grype's own suggestion
+// when it made one, else the first entry of fix.versions.
+func fixVersion(match Match) string {
+	if v := suggestedVersion(match); v != "" {
+		return v
+	}
+	return firstFixVersion(match.Vulnerability.Fix.Versions)
+}
+
+// suggestedVersion returns the first non-empty
+// matchDetails[].fix.suggestedVersion, in order, or "".
+func suggestedVersion(match Match) string {
+	for _, d := range match.MatchDetails {
+		if d.Fix == nil {
+			continue
+		}
+		if v := strings.TrimSpace(d.Fix.SuggestedVersion); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func firstFixVersion(versions []string) string {

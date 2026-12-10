@@ -269,3 +269,113 @@ func TestPreferredCVSSFirstOfEachVersion(t *testing.T) {
 		t.Errorf("v2-only entry must fill the v2 slot only: %+v", b.PreferredCVSS)
 	}
 }
+
+// Grype lists fix.versions ascending, so for a package with several
+// release branches versions[0] is the oldest branch's fix. Grype itself
+// names the right one since v0.89: matchDetails[].fix.suggestedVersion,
+// the smallest fix above the installed version, computed with its own
+// per-ecosystem comparator.
+func TestFixVersionTable(t *testing.T) {
+	sug := func(v string) MatchDetails { return MatchDetails{Fix: &FixDetails{SuggestedVersion: v}} }
+	cases := []struct {
+		name     string
+		versions []string
+		details  []MatchDetails
+		want     string
+	}{
+		{
+			// real shape: an openjdk 21 package must not be told to move to the Java 17 fix
+			name:     "multi-branch, suggestion picks the matching branch",
+			versions: []string{"17.0.21.1", "21.0.13.1"},
+			details:  []MatchDetails{sug("21.0.13.1")},
+			want:     "21.0.13.1",
+		},
+		{
+			name:     "go stdlib 1.26.2: oldest listed fix 1.25.10 is below the installed version",
+			versions: []string{"1.25.10", "1.26.3"},
+			details:  []MatchDetails{sug("1.26.3")},
+			want:     "1.26.3",
+		},
+		{
+			name:     "no suggestion: falls back to the first listed version",
+			versions: []string{"1.3.1", "2.0.0"},
+			details:  []MatchDetails{{Matcher: "apk-matcher"}},
+			want:     "1.3.1",
+		},
+		{
+			name:     "no matchDetails at all: falls back",
+			versions: []string{"1.3.1"},
+			want:     "1.3.1",
+		},
+		{
+			name:     "empty and blank suggestions count as none",
+			versions: []string{"4.5.6"},
+			details:  []MatchDetails{sug(""), sug("  ")},
+			want:     "4.5.6",
+		},
+		{
+			name:     "first non-empty suggestion across matchDetails wins, in order",
+			versions: []string{"1.0.0"},
+			details:  []MatchDetails{{Matcher: "x"}, sug("2.0.0"), sug("3.0.0")},
+			want:     "2.0.0",
+		},
+		{
+			name:     "suggestion without any fix.versions is still reported",
+			versions: nil,
+			details:  []MatchDetails{sug("7.1")},
+			want:     "7.1",
+		},
+		{
+			name: "no fix at all",
+			want: "",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			doc := &Document{Matches: []Match{{
+				Vulnerability: Vulnerability{
+					VulnerabilityMetadata: VulnerabilityMetadata{ID: "CVE-2026-0100", Severity: "High"},
+					Fix:                   Fix{Versions: c.versions},
+				},
+				MatchDetails: c.details,
+				Artifact:     Package{Name: "p", Version: "1"},
+			}}}
+			if got := mustMap(t, newTestMapper(), doc).Vulnerabilities[0].FixVersion; got != c.want {
+				t.Errorf("fix_version = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Two matches for the same finding fold into one item. A suggestion that
+// only the later duplicate carries must not be lost behind the first
+// duplicate's fix.versions fallback; an earlier suggestion is never
+// replaced by a later one.
+func TestFixVersionAcrossDuplicateMatches(t *testing.T) {
+	mk := func(id string, versions []string, suggestion string) Match {
+		m := Match{
+			Vulnerability: Vulnerability{
+				VulnerabilityMetadata: VulnerabilityMetadata{ID: id, Severity: "High"},
+				Fix:                   Fix{Versions: versions},
+			},
+			Artifact: Package{Name: "stdlib", Version: "go1.26.2"},
+		}
+		if suggestion != "" {
+			m.MatchDetails = []MatchDetails{{Fix: &FixDetails{SuggestedVersion: suggestion}}}
+		}
+		return m
+	}
+	doc := &Document{Matches: []Match{
+		mk("CVE-2026-1", []string{"1.25.10", "1.26.3"}, ""),
+		mk("CVE-2026-1", []string{"1.25.10", "1.26.3"}, "1.26.3"),
+		mk("CVE-2026-2", []string{"1.25.10", "1.26.3"}, "1.26.3"),
+		mk("CVE-2026-2", []string{"1.25.10", "1.26.3"}, "1.27.0"),
+	}}
+	rep := mustMap(t, newTestMapper(), doc)
+	if got := findItem(t, rep, "CVE-2026-1").FixVersion; got != "1.26.3" {
+		t.Errorf("later duplicate's suggestion must replace the fallback, got %q", got)
+	}
+	if got := findItem(t, rep, "CVE-2026-2").FixVersion; got != "1.26.3" {
+		t.Errorf("an existing suggestion must stay, got %q", got)
+	}
+}

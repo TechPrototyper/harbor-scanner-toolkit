@@ -94,8 +94,10 @@ func KeyOf(it harbor.VulnerabilityItem, opts Options) Key {
 //   - key: (CanonicalID, NormalizePackage(pkg), NormalizeVersion(version));
 //     duplicates are folded both within one engine and across engines
 //   - severity: highest wins
-//   - fix_version: union of the comma/space separated version lists,
-//     deduplicated, sorted, joined with ","
+//   - fix_version: union of the comma separated version lists (Trivy
+//     reports several release branches as "17.0.21.1, 21.0.13.1", Grype
+//     one suggested version), trimmed, deduplicated, sorted as plain
+//     strings (byte-wise, not by version order), joined with ","
 //   - description: longest non-empty, then the provenance prefix
 //   - links: union, deduplicated, stable order (engine order, then
 //     the order within the engine)
@@ -308,8 +310,11 @@ func engineID(it harbor.VulnerabilityItem) string {
 	return it.ID
 }
 
-// mergeFixVersion unions the comma/space separated version lists of all
-// items: deduplicated, sorted, joined with ",".
+// mergeFixVersion unions the comma separated version lists of all items:
+// every value is split on commas, each part trimmed, empty parts dropped,
+// duplicates removed, and the rest sorted as plain strings (byte-wise,
+// so "1.10.0" sorts before "1.9.0") and joined with ",". The order is
+// independent of which engine reported a version and of the item order.
 func mergeFixVersion(items []harbor.VulnerabilityItem) string {
 	seen := make(map[string]bool)
 	parts := make([]string, 0)
