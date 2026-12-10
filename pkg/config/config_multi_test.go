@@ -76,7 +76,7 @@ func TestEnginesValidation(t *testing.T) {
 	}
 }
 
-// Review after M6: main decided the code path by engine COUNT
+// Regression: main decided the code path by engine COUNT
 // (len(cfg.Engines) > 1), so SCANNER_ENGINES=trivy fell through to the
 // legacy single-runner path - which runs Grype. The adapter would have
 // reported Grype findings while the operator had configured Trivy.

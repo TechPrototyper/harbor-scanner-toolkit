@@ -49,8 +49,7 @@ const (
 	AttrCVSS = harbor.AttrCVSS
 )
 
-// Map translates doc into a ScanReport for artifact. Rules (see
-// docs/ARCHITECTURE.md, "Mapping"):
+// Map translates doc into a ScanReport for artifact. Rules:
 //   - one item per (id, package, version); duplicates are merged, links
 //     unioned, first layer kept
 //   - severity mapped 1:1 (Critical/High/Medium/Low/Negligible/Unknown)

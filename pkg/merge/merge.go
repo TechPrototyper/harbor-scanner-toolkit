@@ -56,8 +56,8 @@ func CanonicalID(id string) string {
 		return id
 	}
 	// Non-CVE identifiers arrive here already resolved where possible:
-	// the drivers do step 2 of the canonicalisation (see
-	// docs/ARCHITECTURE-multi.md § 3) before the merge sees the item.
+	// the drivers resolve an engine's own identifier to a CVE before the
+	// merge sees the item.
 	return id
 }
 
@@ -90,7 +90,7 @@ func KeyOf(it harbor.VulnerabilityItem, opts Options) Key {
 
 // Merge folds the successful engine results into one item list.
 //
-// Rules (docs/ARCHITECTURE-multi.md § 4):
+// Rules:
 //   - key: (CanonicalID, NormalizePackage(pkg), NormalizeVersion(version));
 //     duplicates are folded both within one engine and across engines
 //   - severity: highest wins
@@ -433,10 +433,9 @@ func copyVendorCVSS(e harbor.VendorCVSS) harbor.VendorCVSS {
 	return e
 }
 
-// provenancePrefix builds the description prefix per
-// docs/ARCHITECTURE-multi.md § 5: "(*)" when every successful engine
-// reported the finding, otherwise the sorted initials of the reporting
-// engines.
+// provenancePrefix builds the description prefix: "(*)" when every
+// successful engine reported the finding, otherwise the sorted initials of
+// the reporting engines.
 func provenancePrefix(contribNames, allNames []string, initials map[string]string) string {
 	if len(contribNames) == len(allNames) {
 		return "(*)"

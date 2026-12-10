@@ -169,7 +169,7 @@ func TestLegacyScanRequestStillWorks(t *testing.T) {
 	}
 }
 
-// Review after M2: the driver built its mapper with hardcoded defaults,
+// Regression: the driver built its mapper with hardcoded defaults,
 // so SCANNER_PREFER_CVE=false was silently ignored on the engine path
 // while the legacy path honoured it.
 func TestDriverHonoursMapperOptions(t *testing.T) {

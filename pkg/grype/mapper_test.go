@@ -237,7 +237,7 @@ func TestMapEmptyDocument(t *testing.T) {
 	}
 }
 
-// Regression (review after WP2): the first CVSS 3.x and the first CVSS
+// Regression: the first CVSS 3.x and the first CVSS
 // 2.x entry must win, and a v2-only entry must never land in the v3 slot.
 func TestPreferredCVSSFirstOfEachVersion(t *testing.T) {
 	doc := &Document{Matches: []Match{{

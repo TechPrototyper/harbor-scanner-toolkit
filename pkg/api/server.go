@@ -43,7 +43,7 @@ type Options struct {
 	MapperOptions grype.MapperOptions
 	Logger        *slog.Logger // nil -> slog.Default()
 
-	// Multi-engine wiring (docs/ARCHITECTURE-multi.md § 6). When Engines
+	// Multi-engine wiring. When Engines
 	// is non-empty the server runs them through engine.RunAll and folds
 	// the results with merge.Merge; Runner is then unused.
 	Engines []engine.Named

@@ -41,7 +41,7 @@ type Config struct {
 	PreferCVE       bool          // SCANNER_PREFER_CVE, default true
 	LogLevel        string        // SCANNER_LOG_LEVEL, default "info" (debug|info|warn|error)
 
-	// Multi-engine settings (docs/ARCHITECTURE-multi.md § 8).
+	// Multi-engine settings.
 	Engines           []string      // SCANNER_ENGINES, default ["grype"]
 	EngineTimeout     time.Duration // SCANNER_ENGINE_TIMEOUT, default 5m
 	AllowPartial      bool          // SCANNER_ALLOW_PARTIAL, default false

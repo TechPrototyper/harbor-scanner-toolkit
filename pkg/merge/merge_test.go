@@ -352,7 +352,7 @@ func TestMergeSourcesSorted(t *testing.T) {
 	}
 }
 
-// Review after M4: the flat union of vendor_attributes let the
+// Regression: the flat union of vendor_attributes let the
 // alphabetically later engine win the per-engine keys, so a finding
 // reported by both engines ended up claiming source="trivy" while
 // sources=[grype trivy]. Measured on the golden data: 94 of 115 items
@@ -389,7 +389,7 @@ func TestMergeGoldenHasNoSingularSource(t *testing.T) {
 	}
 }
 
-// Review after M4: the prefix was only prepended when a description
+// Regression: the prefix was only prepended when a description
 // existed, so a finding without one silently lost its provenance in
 // Harbor's UI - the one place where the prefix is the only visible
 // marker. Every item carries exactly one prefix.
@@ -448,7 +448,7 @@ func TestMergeProvenancePrefixDisabled(t *testing.T) {
 	}
 }
 
-// M5: "(*)" means "every engine that actually ran reported this". When
+// "(*)" means "every engine that actually ran reported this". When
 // an engine failed, the remaining engine's findings are complete as far
 // as the scan goes, so they carry (*) - not (G).
 func TestMergePrefixCountsOnlySuccessfulEngines(t *testing.T) {
@@ -466,7 +466,7 @@ func TestMergePrefixCountsOnlySuccessfulEngines(t *testing.T) {
 	}
 }
 
-// M5: with more than two engines a partial hit shows the sorted
+// with more than two engines a partial hit shows the sorted
 // initials of the engines that reported it.
 func TestMergePrefixThreeEngines(t *testing.T) {
 	o := testOptions()
@@ -484,7 +484,7 @@ func TestMergePrefixThreeEngines(t *testing.T) {
 	}
 }
 
-// M5: an engine whose name shares no initial with the registry falls
+// an engine whose name shares no initial with the registry falls
 // back to its own first letter, so the prefix never comes out empty.
 func TestMergePrefixFallsBackToEngineName(t *testing.T) {
 	o := NewOptions() // no Initials map at all

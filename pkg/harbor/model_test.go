@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// Baseline test: always green, so the workspace has a test suite from
-// the very first run (coderplus treats "no tests" as unmeasured).
+// Harbor aggregates by severity rank, so the ranks must be a strict order.
 func TestSeverityRankOrder(t *testing.T) {
 	order := []Severity{SevUnknown, SevNegligible, SevLow, SevMedium, SevHigh, SevCritical}
 	for i := 1; i < len(order); i++ {

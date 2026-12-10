@@ -225,7 +225,7 @@ func TestRunAllConcurrentSafety(t *testing.T) {
 	wg.Wait()
 }
 
-// Review after M1: a panicking driver unwound before Duration was
+// Regression: a panicking driver unwound before Duration was
 // assigned, so its Result carried Duration 0 - the one case where the
 // operator most wants to know how long it ran before dying.
 func TestRunAllMeasuresDurationEvenOnPanic(t *testing.T) {
@@ -239,7 +239,7 @@ func TestRunAllMeasuresDurationEvenOnPanic(t *testing.T) {
 	}
 }
 
-// Review after M1: timeout <= 0 must mean "no per-engine deadline", not
+// Regression: timeout <= 0 must mean "no per-engine deadline", not
 // "already expired" - a zero value in the config would otherwise fail
 // every scan with DeadlineExceeded before the engine even starts.
 func TestRunAllZeroTimeoutMeansNoDeadline(t *testing.T) {
