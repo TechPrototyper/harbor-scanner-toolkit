@@ -13,8 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/dbrefresh"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/grype"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/harbor"
@@ -57,6 +59,27 @@ type Options struct {
 	// EngineInfoTTL caches the engines' Info() answers for /metadata,
 	// which Harbor polls; zero means the default of 10 minutes.
 	EngineInfoTTL time.Duration
+
+	// Gate, when set, is entered as a reader for the whole of every scan
+	// (all engines, or the legacy runner): a database refresh holds it as
+	// the writer, so a scan never meets a database that is being replaced,
+	// and scans that arrive during a refresh wait for it. See package
+	// dbrefresh. A scan waiting for the gate stays Pending.
+	Gate *dbrefresh.Gate
+	// MaxConcurrent caps the scans that run at once; zero means no cap.
+	// Further scans stay Pending (Harbor sees the same 302 as for a
+	// queued job anywhere) until a slot frees up. Harbor's "scan all"
+	// starts hundreds at once, each running every engine in parallel.
+	MaxConcurrent int
+	// QueueTimeout bounds how long a scan may wait for a slot and for a
+	// database refresh together before it starts; when it expires the job
+	// fails with a message that says what it waited for, so Harbor gets
+	// an error instead of an endless 302. Zero means no bound. It does not
+	// count towards the engine timeouts: those start with the engines.
+	QueueTimeout time.Duration
+	// BaseContext ends the wait of queued scans, e.g. at shutdown; running
+	// scans are not affected. nil means context.Background().
+	BaseContext context.Context
 }
 
 // Server wires handlers, store and runner. Scans run in goroutines:
@@ -73,6 +96,10 @@ type Server struct {
 	infoMu sync.Mutex
 	info   []engine.Info
 	infoAt time.Time
+
+	// slots holds one token per running scan when MaxConcurrent is set.
+	slots   chan struct{}
+	waiting atomic.Int64 // scans queued for a slot or the gate
 }
 
 // New builds a Server. Routes (all under BasePath):
@@ -97,6 +124,9 @@ func New(opts Options, store job.Store, runner grype.Runner) *Server {
 		opts.Logger = slog.Default()
 	}
 	s := &Server{opts: opts, store: store, runner: runner, mux: http.NewServeMux()}
+	if opts.MaxConcurrent > 0 {
+		s.slots = make(chan struct{}, opts.MaxConcurrent)
+	}
 	s.mux.HandleFunc("GET "+BasePath+"/metadata", s.handleMetadata)
 	s.mux.HandleFunc("POST "+BasePath+"/scan", s.handleScan)
 	s.mux.HandleFunc("GET "+BasePath+"/scan/{id}/report", s.handleReport)
@@ -203,20 +233,104 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, harbor.MimeTypeScanResponse, harbor.ScanResponse{ID: j.ID})
 }
 
+// errQueueTimeout is the cause of a QueueTimeout expiry.
+var errQueueTimeout = errors.New("queue timeout")
+
+// admitError is a scan's wait in the queue that ended without admission.
+type admitError struct {
+	waitingFor string // what the scan was waiting for
+	cause      error  // errQueueTimeout, or why BaseContext ended
+}
+
+func (e *admitError) Error() string { return "waiting for " + e.waitingFor + ": " + e.cause.Error() }
+func (e *admitError) Unwrap() error { return e.cause }
+
+// admit waits until the scan may start: a free slot when MaxConcurrent is
+// set, then the read side of the gate, i.e. no database refresh running or
+// due. It returns the func that gives both back. The wait ends with an
+// error when ctx does; the message says which of the two it was waiting for.
+func (s *Server) admit(ctx context.Context) (release func(), err error) {
+	s.waiting.Add(1)
+	defer s.waiting.Add(-1)
+	releaseSlot := func() {}
+	if s.slots != nil {
+		select {
+		case s.slots <- struct{}{}:
+			releaseSlot = func() { <-s.slots }
+		case <-ctx.Done():
+			return nil, &admitError{waitingFor: fmt.Sprintf("a free scan slot (all %d are busy)", cap(s.slots)), cause: context.Cause(ctx)}
+		}
+	}
+	releaseGate := func() {}
+	if s.opts.Gate != nil {
+		rel, err := s.opts.Gate.RLock(ctx)
+		if err != nil {
+			releaseSlot()
+			return nil, &admitError{waitingFor: "a database refresh to finish", cause: context.Cause(ctx)}
+		}
+		releaseGate = rel
+	}
+	return func() { releaseGate(); releaseSlot() }, nil
+}
+
+// admitContext is the context of a scan's wait in the queue: it ends with
+// BaseContext, and after QueueTimeout when that is set.
+func (s *Server) admitContext() (context.Context, context.CancelFunc) {
+	base := s.opts.BaseContext
+	if base == nil {
+		base = context.Background()
+	}
+	if s.opts.QueueTimeout > 0 {
+		return context.WithTimeoutCause(base, s.opts.QueueTimeout, errQueueTimeout)
+	}
+	return context.WithCancel(base)
+}
+
+// queueError turns the outcome of a failed admit into the job's message.
+func (s *Server) queueError(err error) string {
+	var ae *admitError
+	if !errors.As(err, &ae) {
+		return err.Error()
+	}
+	if errors.Is(ae.cause, errQueueTimeout) {
+		return fmt.Sprintf("scan did not start within %s (SCANNER_QUEUE_TIMEOUT): it was still waiting for %s", s.opts.QueueTimeout, ae.waitingFor)
+	}
+	return fmt.Sprintf("scan cancelled before it started, because the adapter is shutting down: it was waiting for %s", ae.waitingFor)
+}
+
 // runScan drives one job to Finished or Failed. It runs in its own
 // goroutine; panics are recovered and stored as job errors.
+//
+// The job stays Pending until the scan is admitted (a free slot, no
+// database refresh in progress); only then is it Running, and only then do
+// the engines' timeouts start. Waiting in the queue therefore never counts
+// against a scan, however long "scan all" makes it wait.
 func (s *Server) runScan(j *job.Job) {
 	defer func() {
 		if p := recover(); p != nil {
 			_ = s.store.SetError(j.ID, fmt.Sprintf("scan panicked: %v", p))
 		}
 	}()
+	log := s.opts.Logger.With("job", j.ID, "repository", j.Request.Artifact.Repository, "digest", j.Request.Artifact.Digest)
+	queued := time.Now()
+	if s.slots != nil || s.opts.Gate != nil {
+		log.Debug("scan queued", "waiting", s.waiting.Load()+1)
+	}
+	wctx, cancel := s.admitContext()
+	release, err := s.admit(wctx)
+	cancel()
+	if err != nil {
+		msg := s.queueError(err)
+		log.Error("scan did not start", "error", msg, "waited", time.Since(queued).String())
+		_ = s.store.SetError(j.ID, msg)
+		return
+	}
+	defer release()
 	if err := s.store.SetRunning(j.ID); err != nil {
 		return // the job was cleaned up before the scan started
 	}
-	log := s.opts.Logger.With("job", j.ID, "repository", j.Request.Artifact.Repository, "digest", j.Request.Artifact.Digest)
-	log.Info("scan started")
 	start := time.Now()
+	log.Info("scan started", "waited", start.Sub(queued).String())
 	report, err := s.scanJob(context.Background(), j)
 	if err != nil {
 		log.Error("scan failed", "error", err.Error(), "duration", time.Since(start).String())
@@ -413,6 +527,15 @@ func (s *Server) engineInfos(ctx context.Context) []engine.Info {
 		s.infoAt = time.Now()
 	}
 	return s.info
+}
+
+// InvalidateEngineInfo forgets the cached engine answers, so that the next
+// /metadata asks the engines again. Call it after a database was refreshed:
+// the dates it reports then follow at once instead of at the next expiry.
+func (s *Server) InvalidateEngineInfo() {
+	s.infoMu.Lock()
+	s.infoAt = time.Time{}
+	s.infoMu.Unlock()
 }
 
 // ScannerName is the scanner name reported in /metadata for a set of
