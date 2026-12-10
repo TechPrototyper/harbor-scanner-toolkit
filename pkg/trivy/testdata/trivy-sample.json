@@ -6,7 +6,7 @@
   "ReportID": "01a07d22-66cb-79b8-98b2-6a65b2596242",
   "CreatedAt": "2026-09-07T18:30:01.675637972Z",
   "ArtifactID": "sha256:dcfb905f923460a24254cd9ace41a08a2bb030ffce6c63d87306c7894795b89d",
-  "ArtifactName": "10.1.0.243/platform/harbor-scanner-toolkit:v2026.09.07-1",
+  "ArtifactName": "harbor.example/platform/harbor-scanner-toolkit:v2026.09.07-1",
   "ArtifactType": "container_image",
   "Metadata": {
     "Size": 95284736,
@@ -33,12 +33,12 @@
       "sha256:9eda6f4aaa2c719f2bf5aedea703f32d459623b615373f9f440456cc09c85f86"
     ],
     "RepoTags": [
-      "10.1.0.243/platform/harbor-scanner-toolkit:v2026.09.07-1"
+      "harbor.example/platform/harbor-scanner-toolkit:v2026.09.07-1"
     ],
     "RepoDigests": [
-      "10.1.0.243/platform/harbor-scanner-toolkit@sha256:e443c08b535193e6c1b941fab21a8c8b560763e9040d541267989c5b9277a1cb"
+      "harbor.example/platform/harbor-scanner-toolkit@sha256:e443c08b535193e6c1b941fab21a8c8b560763e9040d541267989c5b9277a1cb"
     ],
-    "Reference": "10.1.0.243/platform/harbor-scanner-toolkit:v2026.09.07-1",
+    "Reference": "harbor.example/platform/harbor-scanner-toolkit:v2026.09.07-1",
     "ImageConfig": {
       "architecture": "amd64",
       "created": "2026-09-07T16:21:41.169231394Z",
@@ -220,7 +220,7 @@
   },
   "Results": [
     {
-      "Target": "10.1.0.243/platform/harbor-scanner-toolkit:v2026.09.07-1 (debian 13.6)",
+      "Target": "harbor.example/platform/harbor-scanner-toolkit:v2026.09.07-1 (debian 13.6)",
       "Class": "os-pkgs",
       "Type": "debian",
       "Packages": [
