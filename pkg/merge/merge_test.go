@@ -591,3 +591,50 @@ func TestMergeGoldenFixVersions(t *testing.T) {
 		}
 	}
 }
+
+// Grype writes cwes as {cve, cwe, source, type}; the model used to decode
+// a field named "id" and every Grype-side CWE was lost, so the merged
+// cwe_ids were Trivy's alone. Measured on the golden data: 88 of 115
+// merged findings carried a CWE then, 107 now.
+func TestMergeGoldenCWEIDsIncludeGrype(t *testing.T) {
+	res := goldenResults(t)
+	items := Merge(res, testOptions())
+	withCWE := 0
+	for _, it := range items {
+		if len(it.CweIDs) > 0 {
+			withCWE++
+		}
+		if !sort.StringsAreSorted(it.CweIDs) {
+			t.Errorf("%s: cwe_ids not sorted: %v", it.ID, it.CweIDs)
+		}
+	}
+	if withCWE != 107 {
+		t.Errorf("findings with cwe_ids = %d, want 107 (88 before Grype's CWEs were decoded)", withCWE)
+	}
+	// every CWE either engine reported survives the merge
+	merged := map[Key]map[string]bool{}
+	for _, it := range items {
+		set := map[string]bool{}
+		for _, c := range it.CweIDs {
+			set[c] = true
+		}
+		merged[KeyOf(it, testOptions())] = set
+	}
+	for _, r := range res {
+		for _, it := range r.Items {
+			for _, c := range it.CweIDs {
+				if !merged[KeyOf(it, testOptions())][c] {
+					t.Errorf("%s %s (%s): %s lost in the merge", it.ID, it.Pkg, r.Engine, c)
+				}
+			}
+		}
+	}
+	// the finding that named the gap: only Grype knows CWE-288 for it
+	for _, it := range items {
+		if it.ID == "CVE-2026-34040" && it.Pkg == "github.com/docker/docker" {
+			if strings.Join(it.CweIDs, ",") != "CWE-288" {
+				t.Errorf("CVE-2026-34040: cwe_ids = %v, want [CWE-288]", it.CweIDs)
+			}
+		}
+	}
+}

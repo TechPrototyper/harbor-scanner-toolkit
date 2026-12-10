@@ -1,0 +1,174 @@
+{
+ "matches": [
+  {
+   "vulnerability": {
+    "id": "CVE-2026-112314",
+    "dataSource": "https://ubuntu.com/security/CVE-2026-112314",
+    "namespace": "ubuntu:distro:ubuntu:26.04",
+    "severity": "Medium",
+    "urls": [],
+    "cvss": [],
+    "epss": [
+     {
+      "cve": "CVE-2026-112314",
+      "epss": 0.01406,
+      "percentile": 0.73524,
+      "date": "2026-12-04"
+     }
+    ],
+    "cwes": [
+     {
+      "cve": "CVE-2026-112314",
+      "cwe": "CWE-772",
+      "source": "secalert@redhat.com",
+      "type": "Secondary"
+     }
+    ],
+    "fix": {
+     "versions": [
+      "1.22.1-2ubuntu4.3"
+     ],
+     "state": "fixed",
+     "available": [
+      {
+       "version": "1.22.1-2ubuntu4.3",
+       "date": "2026-11-25",
+       "kind": "advisory"
+      }
+     ]
+    },
+    "advisories": [],
+    "risk": 0.703
+   },
+   "relatedVulnerabilities": [
+    {
+     "id": "CVE-2026-112314",
+     "dataSource": "https://nvd.nist.gov/vuln/detail/CVE-2026-112314",
+     "namespace": "nvd:cpe",
+     "severity": "High",
+     "urls": [
+      "https://access.redhat.com/errata/RHSA-2026:102947",
+      "https://access.redhat.com/errata/RHSA-2026:104755",
+      "https://access.redhat.com/errata/RHSA-2026:104803",
+      "https://access.redhat.com/errata/RHSA-2026:97811",
+      "https://access.redhat.com/errata/RHSA-2026:99624",
+      "https://access.redhat.com/errata/RHSA-2026:99625",
+      "https://access.redhat.com/errata/RHSA-2026:99715",
+      "https://access.redhat.com/errata/RHSA-2026:99716",
+      "https://access.redhat.com/security/cve/CVE-2026-112314",
+      "https://bugzilla.redhat.com/show_bug.cgi?id=2478446"
+     ],
+     "description": "clnttcp_call() in lib/rpc/clnt_tcp.c in MIT Kerberos 5 (aka krb5) does not free the RPC reply verifier between retries, which allows remote attackers to cause a denial of service (memory leak in GSS-RPC client programs) by injecting RPC replies with mismatched XIDs or by triggering authentication retries.",
+     "cvss": [
+      {
+       "source": "secalert@redhat.com",
+       "type": "Secondary",
+       "version": "3.1",
+       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "metrics": {
+        "baseScore": 7.5,
+        "exploitabilityScore": 3.9,
+        "impactScore": 3.6
+       },
+       "vendorMetadata": {}
+      }
+     ],
+     "epss": [
+      {
+       "cve": "CVE-2026-112314",
+       "epss": 0.01406,
+       "percentile": 0.73524,
+       "date": "2026-12-04"
+      }
+     ],
+     "cwes": [
+      {
+       "cve": "CVE-2026-112314",
+       "cwe": "CWE-772",
+       "source": "secalert@redhat.com",
+       "type": "Secondary"
+      }
+     ]
+    }
+   ],
+   "matchDetails": [
+    {
+     "type": "exact-indirect-match",
+     "matcher": "dpkg-matcher",
+     "searchedBy": {
+      "distro": {
+       "type": "ubuntu",
+       "version": "26.04"
+      },
+      "package": {
+       "name": "krb5",
+       "version": "1.22.1-2ubuntu4.1"
+      },
+      "namespace": "ubuntu:distro:ubuntu:26.04"
+     },
+     "found": {
+      "vulnerabilityID": "CVE-2026-112314",
+      "versionConstraint": "< 1.22.1-2ubuntu4.3 (deb)"
+     },
+     "fix": {
+      "suggestedVersion": "1.22.1-2ubuntu4.3"
+     }
+    }
+   ],
+   "artifact": {
+    "id": "a14a21eb8bcc5f1a",
+    "name": "libgssapi-krb5-2",
+    "version": "1.22.1-2ubuntu4.1",
+    "type": "deb",
+    "locations": [
+     {
+      "path": "/var/lib/dpkg/status",
+      "layerID": "sha256:abde5fd16dc193e45371b5e22d0f2f744b0218876fa21f1a0ae5ed230c16426f",
+      "accessPath": "/var/lib/dpkg/status",
+      "annotations": {
+       "evidence": "primary"
+      }
+     },
+     {
+      "path": "/usr/share/doc/libgssapi-krb5-2/copyright",
+      "layerID": "sha256:abde5fd16dc193e45371b5e22d0f2f744b0218876fa21f1a0ae5ed230c16426f",
+      "accessPath": "/usr/share/doc/libgssapi-krb5-2/copyright",
+      "annotations": {
+       "evidence": "supporting"
+      }
+     },
+     {
+      "path": "/var/lib/dpkg/info/libgssapi-krb5-2:amd64.md5sums",
+      "layerID": "sha256:abde5fd16dc193e45371b5e22d0f2f744b0218876fa21f1a0ae5ed230c16426f",
+      "accessPath": "/var/lib/dpkg/info/libgssapi-krb5-2:amd64.md5sums",
+      "annotations": {
+       "evidence": "supporting"
+      }
+     }
+    ],
+    "language": "",
+    "licenses": [
+     "sha256:936728f4181718f42951b881c1e8f1386bf6b2723c4fbc533c374d6f42c71816"
+    ],
+    "cpes": [
+     "cpe:2.3:a:libgssapi-krb5-2:libgssapi-krb5-2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi-krb5-2:libgssapi_krb5_2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi_krb5_2:libgssapi-krb5-2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi_krb5_2:libgssapi_krb5_2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi-krb5:libgssapi-krb5-2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi-krb5:libgssapi_krb5_2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi_krb5:libgssapi-krb5-2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi_krb5:libgssapi_krb5_2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi:libgssapi-krb5-2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*",
+     "cpe:2.3:a:libgssapi:libgssapi_krb5_2:1.22.1-2ubuntu4.1:*:*:*:*:*:*:*"
+    ],
+    "purl": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.1?arch=amd64&distro=ubuntu-26.04&upstream=krb5",
+    "upstreams": [
+     {
+      "name": "krb5"
+     }
+    ]
+   }
+  }
+ ]
+}

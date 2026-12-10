@@ -12,7 +12,7 @@
           {"source": "nvd@nist.gov", "type": "Primary", "version": "3.1", "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "metrics": {"baseScore": 9.8, "exploitabilityScore": 3.9, "impactScore": 5.9}, "vendorMetadata": {}},
           {"source": "nvd@nist.gov", "type": "Primary", "version": "2.0", "vector": "AV:N/AC:L/Au:N/C:P/I:P/A:P", "metrics": {"baseScore": 7.5}, "vendorMetadata": {}}
         ],
-        "cwes": [{"id": "CWE-190", "source": "nvd@nist.gov"}],
+        "cwes": [{"cve": "CVE-2023-45853", "cwe": "CWE-190", "source": "nvd@nist.gov", "type": "Primary"}],
         "fix": {"versions": ["1.3.1"], "state": "fixed"},
         "advisories": [],
         "risk": 45.2

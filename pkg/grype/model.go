@@ -54,9 +54,14 @@ type VulnerabilityMetadata struct {
 	CWEs        []CWE    `json:"cwes,omitempty"`
 }
 
+// CWE is an entry of vulnerability.cwes. Since Grype v0.101 these are
+// objects {cve, cwe, source, type}; the identifier is the field "cwe",
+// not "id", so decoding "id" yields no CWE at all.
 type CWE struct {
-	ID     string `json:"id"`
+	CVE    string `json:"cve,omitempty"`
+	ID     string `json:"cwe"` // e.g. "CWE-190"
 	Source string `json:"source,omitempty"`
+	Type   string `json:"type,omitempty"` // "Primary" or "Secondary"
 }
 
 type Cvss struct {

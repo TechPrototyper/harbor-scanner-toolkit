@@ -58,7 +58,7 @@ const (
 //     because Grype sorts that list ascending; empty if there is no fix
 //   - links = dataSource first, then urls, deduplicated, in order
 //   - preferred_cvss from the first CVSS 3.x and first CVSS 2.x entry
-//   - cwe_ids from cwes
+//   - cwe_ids from cwes[].cwe, empty IDs dropped, repeats removed, first-seen order
 //   - report.Severity = highest item severity, SevUnknown if no items
 //   - items sorted by severity (desc), then id (asc), then package
 func (m *Mapper) Map(doc *Document, artifact harbor.Artifact) *harbor.ScanReport {
@@ -264,10 +264,19 @@ func preferredCVSS(cvss []Cvss) *harbor.CVSSDetails {
 	return &d
 }
 
+// cweIDs lists the CWE identifiers of a vulnerability: empty ones
+// dropped, repeats removed (the same CWE is often reported by several
+// sources), first-seen order kept.
 func cweIDs(cwes []CWE) []string {
 	ids := make([]string, 0, len(cwes))
+	seen := make(map[string]bool, len(cwes))
 	for _, c := range cwes {
-		ids = append(ids, c.ID)
+		id := strings.TrimSpace(c.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
 	return ids
 }

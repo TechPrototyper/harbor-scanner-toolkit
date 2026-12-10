@@ -379,3 +379,73 @@ func TestFixVersionAcrossDuplicateMatches(t *testing.T) {
 		t.Errorf("an existing suggestion must stay, got %q", got)
 	}
 }
+
+func loadDistroFixture(t *testing.T) *Document {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/grype-distro.json") // excerpt of real Grype output
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc Document
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return &doc
+}
+
+// Real Grype output (v0.101+) writes cwes as {cve, cwe, source, type}.
+// Decoding "id" instead of "cwe" left every item without CWE IDs.
+func TestMapCWEIDsFromRealOutput(t *testing.T) {
+	rep := mustMap(t, newTestMapper(), loadDistroFixture(t))
+	for id, want := range map[string]string{"CVE-2026-4738": "CWE-119", "CVE-2026-121758": "CWE-126"} {
+		if got := findItem(t, rep, id).CweIDs; len(got) != 1 || got[0] != want {
+			t.Errorf("%s: cwe_ids = %q, want [%s]", id, got, want)
+		}
+	}
+	if got := findItem(t, rep, "CVE-2026-107364").CweIDs; len(got) != 0 {
+		t.Errorf("no cwes in the record: cwe_ids = %q, want empty", got)
+	}
+}
+
+func TestDecodeCWEObject(t *testing.T) {
+	var c CWE
+	raw := `{"cve":"CVE-2026-1","cwe":"CWE-79","source":"nvd@nist.gov","type":"Primary"}`
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.ID != "CWE-79" || c.CVE != "CVE-2026-1" || c.Source != "nvd@nist.gov" || c.Type != "Primary" {
+		t.Errorf("decoded %+v", c)
+	}
+}
+
+func TestMapSampleCWE(t *testing.T) {
+	z := findItem(t, mustMap(t, newTestMapper(), loadFixture(t)), "CVE-2023-45853")
+	if len(z.CweIDs) != 1 || z.CweIDs[0] != "CWE-190" {
+		t.Errorf("cwe_ids = %v", z.CweIDs)
+	}
+}
+
+func TestCWEIDsDropEmptyAndDeduplicate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   []CWE
+		want []string
+	}{
+		"nil":                  {nil, []string{}},
+		"all empty":            {[]CWE{{ID: ""}, {ID: "  "}}, []string{}},
+		"empty dropped":        {[]CWE{{ID: ""}, {ID: "CWE-79"}, {ID: ""}}, []string{"CWE-79"}},
+		"repeats from sources": {[]CWE{{ID: "CWE-79", Source: "nvd@nist.gov"}, {ID: "CWE-79", Source: "security@ubuntu.com"}, {ID: "CWE-20"}}, []string{"CWE-79", "CWE-20"}},
+		"first-seen order":     {[]CWE{{ID: "CWE-770"}, {ID: "CWE-20"}, {ID: "CWE-770"}, {ID: "CWE-1"}}, []string{"CWE-770", "CWE-20", "CWE-1"}},
+	} {
+		got := cweIDs(tc.in)
+		if got == nil || len(got) != len(tc.want) {
+			t.Errorf("%s: cweIDs = %#v, want %#v", name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s: cweIDs = %#v, want %#v", name, got, tc.want)
+				break
+			}
+		}
+	}
+}
