@@ -60,11 +60,12 @@ type Options struct {
 	// which Harbor polls; zero means the default of 10 minutes.
 	EngineInfoTTL time.Duration
 
-	// Gate, when set, is entered as a reader for the whole of every scan
-	// (all engines, or the legacy runner): a database refresh holds it as
-	// the writer, so a scan never meets a database that is being replaced,
-	// and scans that arrive during a refresh wait for it. See package
-	// dbrefresh. A scan waiting for the gate stays Pending.
+	// Gate is entered as a reader for the whole of every scan (all
+	// engines, or the legacy runner): a database refresh holds it as the
+	// writer, so a scan never meets a database that is being replaced, and
+	// scans that arrive during a refresh wait for it. See package
+	// dbrefresh. A scan waiting for the gate stays Pending. Left nil, the
+	// server makes its own, which Server.Gate returns.
 	Gate *dbrefresh.Gate
 	// MaxConcurrent caps the scans that run at once; zero means no cap.
 	// Further scans stay Pending (Harbor sees the same 302 as for a
@@ -122,6 +123,9 @@ func New(opts Options, store job.Store, runner grype.Runner) *Server {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if opts.Gate == nil {
+		opts.Gate = dbrefresh.NewGate()
 	}
 	s := &Server{opts: opts, store: store, runner: runner, mux: http.NewServeMux()}
 	if opts.MaxConcurrent > 0 {
@@ -261,14 +265,10 @@ func (s *Server) admit(ctx context.Context) (release func(), err error) {
 			return nil, &admitError{waitingFor: fmt.Sprintf("a free scan slot (all %d are busy)", cap(s.slots)), cause: context.Cause(ctx)}
 		}
 	}
-	releaseGate := func() {}
-	if s.opts.Gate != nil {
-		rel, err := s.opts.Gate.RLock(ctx)
-		if err != nil {
-			releaseSlot()
-			return nil, &admitError{waitingFor: "a database refresh to finish", cause: context.Cause(ctx)}
-		}
-		releaseGate = rel
+	releaseGate, err := s.opts.Gate.RLock(ctx)
+	if err != nil {
+		releaseSlot()
+		return nil, &admitError{waitingFor: "a database refresh to finish", cause: context.Cause(ctx)}
 	}
 	return func() { releaseGate(); releaseSlot() }, nil
 }
@@ -313,9 +313,7 @@ func (s *Server) runScan(j *job.Job) {
 	}()
 	log := s.opts.Logger.With("job", j.ID, "repository", j.Request.Artifact.Repository, "digest", j.Request.Artifact.Digest)
 	queued := time.Now()
-	if s.slots != nil || s.opts.Gate != nil {
-		log.Debug("scan queued", "waiting", s.waiting.Load()+1)
-	}
+	log.Debug("scan queued", "waiting", s.waiting.Load()+1)
 	wctx, cancel := s.admitContext()
 	release, err := s.admit(wctx)
 	cancel()
@@ -528,6 +526,9 @@ func (s *Server) engineInfos(ctx context.Context) []engine.Info {
 	}
 	return s.info
 }
+
+// Gate returns the gate scans enter; the refresher holds it as the writer.
+func (s *Server) Gate() *dbrefresh.Gate { return s.opts.Gate }
 
 // InvalidateEngineInfo forgets the cached engine answers, so that the next
 // /metadata asks the engines again. Call it after a database was refreshed:

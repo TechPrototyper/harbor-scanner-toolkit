@@ -463,3 +463,16 @@ func TestGrypesOwnRefusalReachesTheScanError(t *testing.T) {
 		t.Errorf("scan error = %q", msg)
 	}
 }
+
+// A server without an explicit gate makes its own, so that the wiring can
+// hand it to the refresher.
+func TestTheServerOwnsAGateWhenNoneIsGiven(t *testing.T) {
+	s := queueServer(t, newHoldEngine(), nil)
+	if s.Gate() == nil {
+		t.Fatal("Gate() must never be nil")
+	}
+	g := dbrefresh.NewGate()
+	if queueServer(t, newHoldEngine(), func(o *Options) { o.Gate = g }).Gate() != g {
+		t.Fatal("a gate that was given must be the one used")
+	}
+}
