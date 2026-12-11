@@ -148,6 +148,11 @@ update is skipped, so `trivy.Options.MaxDBAge` makes a scan fail with a
 `DBStaleError` that names the database's date and the limit. Grype enforces its
 own five days; its message reaches the scan's error unchanged.
 
+The Trivy driver also turns off Trivy's version check and its telemetry. Every
+Trivy process it starts (scans, database downloads and `trivy version`) runs
+with `TRIVY_SKIP_VERSION_CHECK=true` and `TRIVY_DISABLE_TELEMETRY=true`, so
+none of them contacts `check.trivy.dev`. This is not configurable.
+
 The server also limits concurrency (`api.Options.MaxConcurrent`): scans beyond
 the limit stay `Pending`, become `Running` when they are admitted, and their
 engine timeouts start then, not when they were queued. `QueueTimeout` bounds

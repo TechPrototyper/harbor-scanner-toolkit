@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -69,6 +70,25 @@ func envValue(env []string, key string) (string, bool) {
 	return "", false
 }
 
+// wantQuiet fails the test unless env turns off Trivy's version check and
+// its telemetry, which every Trivy process of the driver must do.
+func wantQuiet(t *testing.T, what string, env []string) {
+	t.Helper()
+	for _, key := range []string{EnvSkipVersionCheck, EnvDisableTelemetry} {
+		if v, ok := envValue(env, key); !ok || v != "true" {
+			t.Errorf("%s: %s = %q (present=%v), want true", what, key, v, ok)
+		}
+	}
+}
+
+// The names are Trivy's: the flags --skip-version-check and
+// --disable-telemetry, read from the environment with the TRIVY_ prefix.
+func TestVersionCheckAndTelemetryVariableNames(t *testing.T) {
+	if EnvSkipVersionCheck != "TRIVY_SKIP_VERSION_CHECK" || EnvDisableTelemetry != "TRIVY_DISABLE_TELEMETRY" {
+		t.Fatalf("variable names changed: %s, %s", EnvSkipVersionCheck, EnvDisableTelemetry)
+	}
+}
+
 func find(t *testing.T, items []harbor.VulnerabilityItem, id, pkg string) harbor.VulnerabilityItem {
 	t.Helper()
 	for _, it := range items {
@@ -110,6 +130,7 @@ func TestScanNeverUpdatesTheDatabasesUnlessAsked(t *testing.T) {
 				t.Errorf("%s: %s = %q (present=%v), want true", name, key, v, ok)
 			}
 		}
+		wantQuiet(t, "scan "+name, cmd.Env)
 	}
 }
 
@@ -125,6 +146,7 @@ func TestUpdateDBLetsTrivyUpdateBothDatabases(t *testing.T) {
 			t.Errorf("%s = %q (present=%v), want false when UpdateDB is set", key, v, ok)
 		}
 	}
+	wantQuiet(t, "scan with UpdateDB", cmd.Env)
 }
 
 func TestImageRef(t *testing.T) {
@@ -166,6 +188,7 @@ func TestBuildCommandBearer(t *testing.T) {
 	if v, _ := envValue(cmd.Env, EnvSkipJavaDBUpdate); v != "true" {
 		t.Errorf("%s = %q, want true by default", EnvSkipJavaDBUpdate, v)
 	}
+	wantQuiet(t, "bearer scan", cmd.Env)
 	// credentials must never appear on the command line
 	if strings.Contains(joined, "tok.en") {
 		t.Error("credentials leaked into argv")
@@ -195,6 +218,7 @@ func TestBuildCommandBasicAndFlags(t *testing.T) {
 	if v, _ := envValue(cmd.Env, EnvSkipDBUpdate); v != "false" {
 		t.Errorf("%s = %q, want false when UpdateDB is set", EnvSkipDBUpdate, v)
 	}
+	wantQuiet(t, "basic scan", cmd.Env)
 }
 
 func TestBuildCommandAnonymousAndBadScheme(t *testing.T) {
@@ -205,6 +229,7 @@ func TestBuildCommandAnonymousAndBadScheme(t *testing.T) {
 	if err != nil {
 		t.Fatalf("anonymous must be allowed: %v", err)
 	}
+	wantQuiet(t, "anonymous scan", cmd.Env)
 	if _, ok := envValue(cmd.Env, EnvUsername); ok {
 		t.Error("no credentials expected")
 	}
@@ -220,11 +245,16 @@ func TestBuildCommandAnonymousAndBadScheme(t *testing.T) {
 
 func TestInfo(t *testing.T) {
 	d := New(Options{})
-	d.Exec = &stubExec{}
+	se := &stubExec{}
+	d.Exec = se
 	info, err := d.Info(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(se.gotArgs) == 0 || se.gotArgs[0] != "version" {
+		t.Fatalf("Info did not run trivy version: %v", se.gotArgs)
+	}
+	wantQuiet(t, "version", se.gotEnv)
 	if info.Name != EngineName || info.Version != "0.68.2" {
 		t.Errorf("info = %+v", info)
 	}
@@ -489,6 +519,7 @@ func TestRefreshDBRunsTheInitContainerCommandsWithoutRegistryCredentials(t *test
 				t.Errorf("call %d: %s = %q (present=%v), want %q", i, key, v, ok, want)
 			}
 		}
+		wantQuiet(t, fmt.Sprintf("refresh call %d", i), c.env)
 		// No registry credential reaches the database registries: the
 		// variables are either absent or empty (which Trivy treats as unset).
 		for _, key := range []string{EnvUsername, EnvPassword, EnvToken} {

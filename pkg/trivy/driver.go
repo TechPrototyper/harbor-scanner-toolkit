@@ -53,7 +53,23 @@ const (
 	// Options.UpdateDB.
 	EnvSkipJavaDBUpdate = "TRIVY_SKIP_JAVA_DB_UPDATE"
 	EnvCacheDir         = "TRIVY_CACHE_DIR"
+	// EnvSkipVersionCheck stops Trivy from asking check.trivy.dev for a
+	// newer release and for announcements; EnvDisableTelemetry stops it
+	// from sending anonymous usage data there. The driver sets both on
+	// every Trivy process it starts: the adapter runs unattended, and
+	// neither is wanted.
+	EnvSkipVersionCheck = "TRIVY_SKIP_VERSION_CHECK"
+	EnvDisableTelemetry = "TRIVY_DISABLE_TELEMETRY"
 )
+
+// quietEnv is what every Trivy invocation carries, whatever its command:
+// no version check and no telemetry.
+func quietEnv() []string {
+	return []string{
+		EnvSkipVersionCheck + "=true",
+		EnvDisableTelemetry + "=true",
+	}
+}
 
 // Execer runs an external command; the same contract as pkg/grype's.
 type Execer interface {
@@ -188,6 +204,7 @@ func splitAuth(auth string) (scheme, credential string) {
 //	env:  Basic <b64(user:pass)> -> TRIVY_USERNAME/TRIVY_PASSWORD
 //	      Bearer <token>         -> TRIVY_REGISTRY_TOKEN
 //	      TRIVY_NO_PROGRESS=true,
+//	      TRIVY_SKIP_VERSION_CHECK=true and TRIVY_DISABLE_TELEMETRY=true,
 //	      TRIVY_SKIP_DB_UPDATE and TRIVY_SKIP_JAVA_DB_UPDATE, both true
 //	      unless Options.UpdateDB,
 //	      TRIVY_INSECURE / TRIVY_NON_SSL when configured,
@@ -200,11 +217,11 @@ func (d *CLIDriver) BuildCommand(t engine.Target) (Command, error) {
 		return Command{}, err
 	}
 	cmd := Command{Args: []string{"image", "--format", "json", "--quiet", "--scanners", "vuln", ref}}
-	env := []string{
-		EnvNoProgress + "=true",
-		EnvSkipDBUpdate + "=" + strconv.FormatBool(!d.Opts.UpdateDB),
-		EnvSkipJavaDBUpdate + "=" + strconv.FormatBool(!d.Opts.UpdateDB),
-	}
+	env := append(quietEnv(),
+		EnvNoProgress+"=true",
+		EnvSkipDBUpdate+"="+strconv.FormatBool(!d.Opts.UpdateDB),
+		EnvSkipJavaDBUpdate+"="+strconv.FormatBool(!d.Opts.UpdateDB),
+	)
 	switch scheme, credential := splitAuth(t.Auth); strings.ToLower(scheme) {
 	case "": // anonymous pull, no credential env
 	case "basic":
@@ -245,16 +262,18 @@ var _ engine.DBRefresher = (*CLIDriver)(nil)
 // TRIVY_PASSWORD or TRIVY_REGISTRY_TOKEN must not be sent there either. An
 // empty value counts as unset for Trivy. The TLS options of the scan
 // registry (TRIVY_INSECURE, TRIVY_NON_SSL) do not apply to the database
-// registries and are left out as well.
+// registries and are left out as well. Like every Trivy process of the
+// driver it runs with the version check and telemetry off
+// (TRIVY_SKIP_VERSION_CHECK, TRIVY_DISABLE_TELEMETRY).
 func (d *CLIDriver) refreshEnv() []string {
-	env := []string{
-		EnvNoProgress + "=true",
-		EnvSkipDBUpdate + "=false",
-		EnvSkipJavaDBUpdate + "=false",
-		EnvUsername + "=",
-		EnvPassword + "=",
-		EnvToken + "=",
-	}
+	env := append(quietEnv(),
+		EnvNoProgress+"=true",
+		EnvSkipDBUpdate+"=false",
+		EnvSkipJavaDBUpdate+"=false",
+		EnvUsername+"=",
+		EnvPassword+"=",
+		EnvToken+"=",
+	)
 	if d.Opts.CacheDir != "" {
 		env = append(env, EnvCacheDir+"="+d.Opts.CacheDir)
 	}
@@ -304,9 +323,10 @@ type versionOutput struct {
 	} `json:"VulnerabilityDB"`
 }
 
-// readVersion runs `trivy version --format json`.
+// readVersion runs `trivy version --format json`, with the version check
+// and telemetry off like every other Trivy process of the driver.
 func (d *CLIDriver) readVersion(ctx context.Context) (versionOutput, error) {
-	out, err := d.Exec.Run(ctx, d.Opts.Path, []string{"version", "--format", "json"}, nil)
+	out, err := d.Exec.Run(ctx, d.Opts.Path, []string{"version", "--format", "json"}, quietEnv())
 	if err != nil {
 		return versionOutput{}, fmt.Errorf("trivy version: %w", err)
 	}
