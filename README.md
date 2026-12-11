@@ -24,7 +24,8 @@ Standard library only. No third-party dependencies.
 |---|---|
 | `pkg/harbor` | Wire types and MIME constants of the Scanner Adapter API v1.0 |
 | `pkg/job` | Asynchronous scan jobs between `POST /scan` and `GET /scan/{id}/report`; in-memory store behind a `Store` interface |
-| `pkg/engine` | `Driver` interface, a registry, and `RunAll` — every engine in parallel, its own timeout, errors and panics isolated per engine |
+| `pkg/engine` | `Driver` interface, the optional `DBRefresher` capability, a registry, and `RunAll` — every engine in parallel, its own timeout, errors and panics isolated per engine |
+| `pkg/dbrefresh` | A gate that keeps scans and database refreshes apart, and a scheduler that refreshes the engines' databases on an interval |
 | `pkg/api` | `http.Handler` for the whole contract: metadata, scan, report, Accept negotiation, error envelopes |
 | `pkg/merge` | Folds the findings of n engines into one deterministic report |
 | `pkg/grype` | Driver for the [Grype](https://github.com/anchore/grype) CLI |
@@ -113,6 +114,59 @@ record: the one with the same ID as the reported finding, or, for an advisory
 that covers several CVEs, the related record with the highest v3 score.
 The description is only borrowed when it unambiguously belongs to the
 finding.
+
+## Keeping the databases current
+
+The engines' vulnerability databases age, and none of the engines can safely
+replace its database while a scan reads it (Grype deletes the old directory and
+renames the new one into place; there is no lock). `pkg/dbrefresh` takes care of
+both halves:
+
+* A **gate** that every scan enters as a reader for as long as its engines run
+  (`api.Options.Gate`, made by the server when not given) and that a refresh
+  holds as the writer. A waiting refresh keeps new scans out, so a stream of
+  overlapping scans cannot starve it; a refresh that cannot get in within
+  `GateWait` gives up for that round, with a warning, and re-admits the scans.
+* A **scheduler** that, every interval, refreshes each engine in turn while it
+  holds the gate. It never refreshes at start (the databases were just put in
+  place), logs one info line per refresh with the engine, the duration and the
+  database date before and after, logs a failure at warn with the engine's
+  stderr and carries on with the next engine, retries exactly the failed
+  engines once, early, and never takes the adapter down.
+
+An engine takes part by implementing `engine.DBRefresher` (`RefreshDB(ctx)
+error`). Grype runs `grype db update`; Trivy runs `trivy image
+--download-db-only` and `--download-java-db-only`, without any registry
+credential.
+
+Scans themselves never update a database. A Trivy scan that updates sends the
+registry token of the image pull to the registry of its databases, which
+refuses it, and Trivy does not retry that error; so the driver runs scans with
+`TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` unless
+`trivy.Options.UpdateDB` is set. Trivy accepts a database of any age once its
+update is skipped, so `trivy.Options.MaxDBAge` makes a scan fail with a
+`DBStaleError` that names the database's date and the limit. Grype enforces its
+own five days; its message reaches the scan's error unchanged.
+
+The server also limits concurrency (`api.Options.MaxConcurrent`): scans beyond
+the limit stay `Pending`, become `Running` when they are admitted, and their
+engine timeouts start then, not when they were queued. `QueueTimeout` bounds
+the wait; a scan that gives up says what it was waiting for.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SCANNER_DB_REFRESH_INTERVAL` | `6h` | refresh interval; zero or negative turns the refresher off |
+| `SCANNER_DB_REFRESH_TIMEOUT` | `10m` | timeout of one engine's refresh |
+| `SCANNER_DB_REFRESH_WAIT` | `15m` | how long a refresh waits for running scans before skipping the round |
+| `SCANNER_DB_MAX_AGE` | `120h` | Trivy scans fail with a database older than this; `0` turns the check off |
+| `SCANNER_TRIVY_SKIP_DB_UPDATE` | `true` | Trivy scans never update a database (leave it on) |
+| `SCANNER_MAX_CONCURRENT` | `2` | scans running at once; `0` means unlimited |
+| `SCANNER_QUEUE_TIMEOUT` | `1h` | how long a scan may wait for a slot or a refresh; `0` means for ever |
+
+The module wires none of this by itself: an adapter builds the
+`dbrefresh.Scheduler` from its engines and the server's `Gate()`, and calls
+`Server.InvalidateEngineInfo` from `OnRefreshed` so that `/metadata` shows the
+new database dates at once.
 
 ## Database dates in `/metadata`
 
